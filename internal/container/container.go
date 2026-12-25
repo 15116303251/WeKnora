@@ -53,6 +53,7 @@ import (
 	"github.com/Tencent/WeKnora/internal/application/service/retriever"
 	"github.com/Tencent/WeKnora/internal/browserskill"
 	"github.com/Tencent/WeKnora/internal/common"
+	"github.com/Tencent/WeKnora/internal/businessrbac"
 	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/database"
 	"github.com/Tencent/WeKnora/internal/datasource"
@@ -805,6 +806,10 @@ func initDatabase(cfg *config.Config) (*gorm.DB, error) {
 		sqlDB.SetMaxIdleConns(10)
 	}
 	sqlDB.SetConnMaxLifetime(time.Duration(10) * time.Minute)
+
+	// Business RBAC technical mapping store (v1.1 通用 RBAC 嵌入方案).
+	// Initialised after migrations so middleware/handlers need no signature changes.
+	businessrbac.Init(cfg, db)
 
 	return db, nil
 }

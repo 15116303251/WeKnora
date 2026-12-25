@@ -186,8 +186,14 @@ func NewRouter(params RouterParams) *gin.Engine {
 	r.POST("/api/v1/local-browser/extension/authorize", params.SessionHandler.BrowserSkillAuthorize)
 	r.POST("/api/v1/local-browser/internal", params.SessionHandler.BrowserSkillInternal)
 
+	// S3 内部映射同步端点（仅 X-Internal-Key，先于全局 Auth 注册）
+	handler.RegisterBusinessRBACRoutes(r)
+
 	// 认证中间件
 	r.Use(middleware.Auth(params.TenantService, params.UserService, params.TenantMemberService, params.TenantAPIKeyService, params.Config))
+
+	// W5: 通用 RBAC 授权外置回调（fail-closed；仅业务 RBAC 模式生效）
+	r.Use(middleware.BusinessAuthorize())
 
 	// 文件服务：统一代理本地/MinIO/COS/TOS存储后端（需要认证）
 	serveFilesWithResources(r, params.FileService, params.StorageBackendResolver, params.ResourceCatalog)

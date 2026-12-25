@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Tencent/WeKnora/internal/application/service"
+	"github.com/Tencent/WeKnora/internal/businessrbac"
 	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/errors"
 	"github.com/Tencent/WeKnora/internal/handler/dto"
@@ -256,6 +257,43 @@ func (h *AuthHandler) Login(c *gin.Context) {
 	ctx := c.Request.Context()
 
 	logger.Info(ctx, "Start user login")
+
+	// W2: in business RBAC mode, delegate credential verification and token
+	// issuance to the business system. WeKnora never stores password hashes
+	// and never signs a login token of its own.
+	if businessrbac.Enabled() {
+		var body map[string]string
+		if err := c.ShouldBindJSON(&body); err != nil {
+			appErr := errors.NewValidationError("Invalid login parameters").WithDetails(err.Error())
+			c.Error(appErr)
+			return
+		}
+		username := strings.TrimSpace(body["username"])
+		if username == "" {
+			username = strings.TrimSpace(body["email"])
+		}
+		password := body["password"]
+		if username == "" || password == "" {
+			appErr := errors.NewValidationError("Username and password are required")
+			c.Error(appErr)
+			return
+		}
+		result, err := businessrbac.BusinessLogin(ctx, username, password)
+		if err != nil {
+			logger.Warnf(ctx, "[business-rbac] login proxy failed: %v", err)
+			c.JSON(http.StatusUnauthorized, gin.H{"success": false, "message": "Login failed"})
+			return
+		}
+		resp := &types.LoginResponse{
+			Success:      true,
+			User:         result.User,
+			ActiveTenant: result.Workspace,
+			Memberships:  []types.Membership{},
+			Token:        result.Token,
+		}
+		c.JSON(http.StatusOK, dto.NewAuthLoginResponse(resp))
+		return
+	}
 
 	var req types.LoginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Tencent/WeKnora/internal/businessrbac"
 	"github.com/Tencent/WeKnora/internal/config"
 	"github.com/Tencent/WeKnora/internal/logger"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -147,6 +148,15 @@ func Auth(
 		bearerPresented := false
 		if token, ok := bearerToken(c); ok {
 			bearerPresented = true
+			// W1/W3/W4: business JWT is the sole identity trust root.
+			if businessrbac.Enabled() {
+				if claims, _, err := businessrbac.ParseBusinessClaims(token); err == nil && claims != nil {
+					if authenticateBusinessJWTUser(c, token, claims) {
+						c.Next()
+					}
+					return
+				}
+			}
 			user, jwtTenantID, err := userService.ValidateToken(c.Request.Context(), token)
 			if err == nil && user != nil {
 				if authenticateJWTUser(c, tenantService, memberService, cfg, user, jwtTenantID) {
@@ -155,6 +165,14 @@ func Auth(
 				return
 			}
 			logger.Warnf(c.Request.Context(), "[auth] bearer token rejected: %v", err)
+		}
+
+		// Hard constraint 4: tenant API keys are not a business authorization
+		// channel in business RBAC mode.
+		if businessrbac.Enabled() {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized: API key channel disabled"})
+			c.Abort()
+			return
 		}
 
 		// 尝试X-API-Key认证（兼容模式）

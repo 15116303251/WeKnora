@@ -96,6 +96,8 @@ type User struct {
 	Avatar string `json:"avatar"     gorm:"type:varchar(500)"`
 	// Workspace ID that the user belongs to
 	TenantID uint64 `json:"tenant_id"  gorm:"index"`
+	// Technical mapping to the business system's sys_user.id (not an identity trust root).
+	ExternalUserID *string `json:"external_user_id,omitempty" gorm:"column:external_user_id;type:varchar(32)"`
 	// Whether the user is active
 	IsActive bool `json:"is_active"  gorm:"default:true"`
 	// Whether the user can access all workspaces (cross-workspace access)

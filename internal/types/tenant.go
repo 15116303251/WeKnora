@@ -88,6 +88,8 @@ type Tenant struct {
 	ID uint64 `yaml:"id"                  json:"id"                  gorm:"primaryKey"`
 	// Name
 	Name string `yaml:"name"                json:"name"`
+	// Technical mapping to the business system's sys_tenant.id (1:1 workspace <-> tenant).
+	ExternalTenantID *int64 `yaml:"external_tenant_id" json:"external_tenant_id,omitempty" gorm:"column:external_tenant_id;type:bigint"`
 	// Description
 	Description string `yaml:"description"         json:"description"`
 	// Status

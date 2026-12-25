@@ -95,6 +95,21 @@ func getJwtSecret() string {
 	return jwtSecret
 }
 
+// GetJwtSecret exposes the single shared JWT signing secret to internal
+// trusted packages (business JWT verification). Never serialize it to HTTP
+// responses or external callers.
+func GetJwtSecret() string {
+	return getJwtSecret()
+}
+
+// GetBusinessJwtSecret derives the signing key from the SAME single JWT_SECRET
+// using the exact Base64(UTF-8) derivation of the business system's
+// JwtUtil.init(). It is used only to verify business JWTs; native WeKnora
+// tokens keep using getJwtSecret().
+func GetBusinessJwtSecret() string {
+	return base64.StdEncoding.EncodeToString([]byte(strings.TrimSpace(os.Getenv("JWT_SECRET"))))
+}
+
 // userService implements the UserService interface
 type userService struct {
 	userRepo         interfaces.UserRepository
