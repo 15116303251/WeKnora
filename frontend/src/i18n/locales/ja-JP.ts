@@ -2321,6 +2321,8 @@ export default {
     oidcLoginFailed: 'OIDCログインに失敗しました',
     username: 'ユーザ名',
     email: 'メールアドレス',
+    account: 'アカウント',
+    accountPlaceholder: '業務システムのアカウントを入力してください',
     password: 'パスワード',
     confirmPassword: 'パスワードの確認',
     loginSuccessTitle: 'ログインしました',

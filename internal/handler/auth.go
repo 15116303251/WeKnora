@@ -870,6 +870,10 @@ func (h *AuthHandler) GetAuthConfig(c *gin.Context) {
 		"success":                  true,
 		"registration_mode":        mode,
 		"complex_password_enabled": complexPasswordEnabled,
+		// W2: business RBAC mode signs in with business-system credentials
+		// via the login proxy, so the login field is an account name (not an
+		// email) and self-service registration must stay hidden.
+		"business_rbac_enabled": businessrbac.Enabled(),
 	})
 }
 

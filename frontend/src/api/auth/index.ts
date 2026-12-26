@@ -264,6 +264,8 @@ export interface AuthConfigResponse {
   success: boolean
   registration_mode: 'self_serve' | 'invite_only' | string
   complex_password_enabled: boolean
+  /** 业务 RBAC 模式：登录走业务系统凭据代理，登录字段为账号名而非邮箱。 */
+  business_rbac_enabled?: boolean
 }
 
 export async function getAuthConfig(): Promise<AuthConfigResponse> {

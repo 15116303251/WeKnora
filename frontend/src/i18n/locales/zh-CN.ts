@@ -4904,6 +4904,8 @@ export default {
     oidcLoginFailed: 'OIDC 登录失败',
     username: '用户名',
     email: '邮箱',
+    account: '账号',
+    accountPlaceholder: '请输入业务系统账号',
     password: '密码',
     confirmPassword: '确认密码',
     loginSuccessTitle: '登录成功',

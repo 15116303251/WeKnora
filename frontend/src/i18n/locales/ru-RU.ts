@@ -4902,6 +4902,8 @@ export default {
     oidcLoginFailed: 'Ошибка входа через OIDC',
     username: 'Имя пользователя',
     email: 'Почта Email',
+    account: 'Аккаунт',
+    accountPlaceholder: 'Введите учётную запись бизнес-системы',
     password: 'Пароль',
     confirmPassword: 'Подтвердите пароль',
     loginSuccessTitle: 'Вход выполнен',

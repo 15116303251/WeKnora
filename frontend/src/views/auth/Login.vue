@@ -201,9 +201,10 @@
           <div class="form-content">
             <t-form ref="formRef" :data="formData" :rules="formRules" @submit="handleLogin" layout="vertical"
               label-align="top">
-              <t-form-item :label="$t('auth.email')" name="email">
-                <t-input v-model="formData.email" :placeholder="$t('auth.emailPlaceholder')" type="text"
-                  autocomplete="email" size="large" :disabled="loading" />
+              <t-form-item :label="businessRbacEnabled ? $t('auth.account') : $t('auth.email')" name="email">
+                <t-input v-model="formData.email"
+                  :placeholder="businessRbacEnabled ? $t('auth.accountPlaceholder') : $t('auth.emailPlaceholder')"
+                  type="text" autocomplete="email" size="large" :disabled="loading" />
               </t-form-item>
 
               <t-form-item :label="$t('auth.password')" name="password">
@@ -215,7 +216,7 @@
                 {{ loading ? $t('auth.loggingIn') : $t('auth.login') }}
               </t-button>
 
-              <div class="register-cta" v-if="registrationEnabled">
+              <div class="register-cta" v-if="registrationEnabled && !businessRbacEnabled">
                 <div class="register-cta__divider">
                   <span>{{ $t('auth.firstTime') }}</span>
                 </div>
@@ -421,6 +422,9 @@ const oidcProviderName = ref('')
 // In invite_only mode the link/card are hidden.
 const registrationEnabled = ref(true)
 const complexPasswordEnabled = ref(false)
+// 业务 RBAC 模式（v1.1）：登录字段为业务系统账号名而非邮箱，登录由后端
+// 代理到业务系统验密，自助注册隐藏（身份唯一来源为业务系统 sys_user）。
+const businessRbacEnabled = ref(false)
 
 // invite-link state. When the URL carries ?token=xxx we resolve it to
 // the originating tenant + role and switch the form into a "register
@@ -469,12 +473,21 @@ const registerData = reactive<{ [key: string]: any }>({
 const formRules = computed(() => ({
   email: [
     { required: true, message: t('auth.emailRequired'), type: 'error' },
-    { email: true, message: t('auth.emailInvalid'), type: 'error' }
+    // 业务 RBAC 模式下该字段承载业务系统账号名（如 admin），放开邮箱格式校验；
+    // 账号格式合法性由业务系统登录接口判定。
+    ...(businessRbacEnabled.value
+      ? []
+      : [{ email: true, message: t('auth.emailInvalid'), type: 'error' }])
   ],
   password: [
     { required: true, message: t('auth.passwordRequired'), type: 'error' },
-    { min: 8, message: t('auth.passwordMinLength'), type: 'error' },
-    { max: 32, message: t('auth.passwordMaxLength'), type: 'error' }
+    // 业务 RBAC 模式下密码规则由业务系统侧约束，本地只做非空校验。
+    ...(businessRbacEnabled.value
+      ? []
+      : [
+          { min: 8, message: t('auth.passwordMinLength'), type: 'error' },
+          { max: 32, message: t('auth.passwordMaxLength'), type: 'error' }
+        ])
   ],
 }))
 
@@ -620,6 +633,11 @@ const loadAuthConfig = async () => {
     const response = await getAuthConfig()
     registrationEnabled.value = response.registration_mode !== 'invite_only'
     complexPasswordEnabled.value = response.complex_password_enabled
+    businessRbacEnabled.value = !!response.business_rbac_enabled
+    if (businessRbacEnabled.value) {
+      // 业务 RBAC 模式下身份唯一来源是业务系统，自助注册必须隐藏。
+      registrationEnabled.value = false
+    }
   } catch {
     registrationEnabled.value = true
     complexPasswordEnabled.value = false

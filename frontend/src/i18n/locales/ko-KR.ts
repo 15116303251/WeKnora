@@ -4902,6 +4902,8 @@ export default {
     oidcLoginFailed: 'OIDC 로그인 실패',
     username: '사용자명',
     email: '이메일',
+    account: '계정',
+    accountPlaceholder: '업무 시스템 계정을 입력하세요',
     password: '비밀번호',
     confirmPassword: '비밀번호 확인',
     loginSuccessTitle: '로그인 성공',

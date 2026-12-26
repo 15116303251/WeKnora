@@ -2321,6 +2321,8 @@ export default {
     oidcLoginFailed: 'OIDC login failed',
     username: 'Username',
     email: 'Email',
+    account: 'Account',
+    accountPlaceholder: 'Enter your business-system account',
     password: 'Password',
     confirmPassword: 'Confirm Password',
     loginSuccessTitle: 'Login successful',
