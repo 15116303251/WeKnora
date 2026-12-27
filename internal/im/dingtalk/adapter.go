@@ -3,9 +3,6 @@ package dingtalk
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -89,37 +86,10 @@ func (a *Adapter) HandleURLVerification(c *gin.Context) bool {
 	return false
 }
 
-// VerifyCallback verifies the DingTalk webhook signature (HmacSHA256).
+// VerifyCallback refuses the legacy HTTP protocol because its timestamp-only
+// signature cannot authenticate the message body. Stream events use the SDK.
 func (a *Adapter) VerifyCallback(c *gin.Context) error {
-	if a.clientSecret == "" {
-		return nil
-	}
-
-	timestamp := c.GetHeader("Timestamp")
-	sign := c.GetHeader("Sign")
-	if timestamp == "" || sign == "" {
-		return fmt.Errorf("missing timestamp or sign header")
-	}
-
-	ts, err := strconv.ParseInt(timestamp, 10, 64)
-	if err != nil {
-		return fmt.Errorf("invalid timestamp: %w", err)
-	}
-	diff := time.Now().UnixMilli() - ts
-	if diff > 3600*1000 || diff < -3600*1000 {
-		return fmt.Errorf("timestamp expired")
-	}
-
-	stringToSign := timestamp + "\n" + a.clientSecret
-	h := hmac.New(sha256.New, []byte(a.clientSecret))
-	h.Write([]byte(stringToSign))
-	expectedSign := base64.StdEncoding.EncodeToString(h.Sum(nil))
-
-	if !hmac.Equal([]byte(sign), []byte(expectedSign)) {
-		return fmt.Errorf("invalid signature")
-	}
-
-	return nil
+	return fmt.Errorf("DingTalk HTTP callbacks are disabled; use Stream mode")
 }
 
 // DingTalk callback message structure.
@@ -150,6 +120,7 @@ type atUser struct {
 }
 
 func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
+	im.LimitWebhookBody(c)
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		return nil, fmt.Errorf("read body: %w", err)
@@ -344,8 +315,11 @@ func (a *Adapter) DownloadFile(ctx context.Context, msg *im.IncomingMessage) (io
 		return nil, "", fmt.Errorf("download file: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, err := im.ReadIMResponse(resp.Body)
 		resp.Body.Close()
+		if err != nil {
+			return nil, "", fmt.Errorf("read dingtalk download file response: %w", err)
+		}
 		return nil, "", fmt.Errorf("download file returned %d: %s", resp.StatusCode, string(body))
 	}
 	return resp.Body, msg.FileName, nil
@@ -551,6 +525,11 @@ func (a *Adapter) SendReply(ctx context.Context, incoming *im.IncomingMessage, r
 }
 
 func (a *Adapter) replyViaSessionWebhook(ctx context.Context, webhookURL, content string) error {
+	u, err := url.Parse(webhookURL)
+	if err != nil || u.Scheme != "https" || u.Host != "oapi.dingtalk.com" ||
+		u.User != nil || u.Path != "/robot/sendBySession" {
+		return fmt.Errorf("untrusted dingtalk session webhook")
+	}
 	if err := secutils.ValidateURLForSSRF(webhookURL); err != nil {
 		return fmt.Errorf("dingtalk sessionWebhook rejected by SSRF policy: %w", err)
 	}
@@ -580,7 +559,10 @@ func (a *Adapter) replyViaSessionWebhook(ctx context.Context, webhookURL, conten
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
+		respBody, err := im.ReadIMResponse(resp.Body)
+		if err != nil {
+			return fmt.Errorf("read dingtalk sessionWebhook response: %w", err)
+		}
 		return fmt.Errorf("dingtalk sessionWebhook returned %d: %s", resp.StatusCode, string(respBody))
 	}
 	return nil
@@ -631,7 +613,10 @@ func (a *Adapter) replyViaOpenAPI(ctx context.Context, incoming *im.IncomingMess
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
+		respBody, err := im.ReadIMResponse(resp.Body)
+		if err != nil {
+			return fmt.Errorf("read dingtalk OpenAPI response: %w", err)
+		}
 		return fmt.Errorf("dingtalk OpenAPI returned %d: %s", resp.StatusCode, string(respBody))
 	}
 	return nil
@@ -675,7 +660,10 @@ func (a *Adapter) getAccessToken(ctx context.Context) (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
+		respBody, err := im.ReadIMResponse(resp.Body)
+		if err != nil {
+			return "", fmt.Errorf("read dingtalk accessToken response: %w", err)
+		}
 		return "", fmt.Errorf("dingtalk accessToken returned %d: %s", resp.StatusCode, string(respBody))
 	}
 
@@ -683,7 +671,7 @@ func (a *Adapter) getAccessToken(ctx context.Context) (string, error) {
 		AccessToken string `json:"accessToken"`
 		ExpireIn    int64  `json:"expireIn"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := im.DecodeIMResponse(resp.Body, &result); err != nil {
 		return "", fmt.Errorf("decode token response: %w", err)
 	}
 	if result.AccessToken == "" {
@@ -723,7 +711,10 @@ func (a *Adapter) dingtalkAPI(ctx context.Context, method, path string, body int
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, err := im.ReadIMResponse(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read dingtalk API %s response: %w", path, err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("dingtalk API %s returned %d: %s", path, resp.StatusCode, string(respBody))
 	}
@@ -922,8 +913,17 @@ func (a *Adapter) FinalizeStream(ctx context.Context, incoming *im.IncomingMessa
 	state.mu.Unlock()
 
 	if outTrackID != "" {
-		if err := a.streamingUpdateCard(ctx, outTrackID, finalContent, false); err != nil {
-			logger.Warnf(ctx, "[DingTalk] Failed to finalize card stream: %v", err)
+		err := a.streamingUpdateCard(ctx, outTrackID, finalContent, false)
+		if err != nil {
+			err = a.streamingUpdateCard(ctx, outTrackID, finalContent, false) // retry once
+		}
+		if err != nil {
+			// The IM service falls back to a plain reply, so drop the stream:
+			// EndStream must not send the answer a second time.
+			streamsMu.Lock()
+			delete(dStreams, streamID)
+			streamsMu.Unlock()
+			return fmt.Errorf("finalize card stream: %w", err)
 		}
 	}
 	return nil

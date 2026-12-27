@@ -65,6 +65,7 @@ func (h *IMHandler) CreateIMChannel(c *gin.Context) {
 		Name            string     `json:"name"`
 		Mode            string     `json:"mode"`
 		OutputMode      string     `json:"output_mode"`
+		Locale          string     `json:"locale"`
 		SessionMode     string     `json:"session_mode"`
 		KnowledgeBaseID string     `json:"knowledge_base_id"`
 		Credentials     types.JSON `json:"credentials"`
@@ -79,18 +80,37 @@ func (h *IMHandler) CreateIMChannel(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": invalidIMPlatformError})
 		return
 	}
+	locale, err := normalizeIMLocale(req.Locale)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := im.ValidateCredentialsJSON(req.Credentials); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 
 	channel := &im.IMChannel{
-		TenantID:        tenantID,
-		AgentID:         agentID,
-		Platform:        req.Platform,
-		Name:            req.Name,
-		Mode:            req.Mode,
-		OutputMode:      req.OutputMode,
-		SessionMode:     req.SessionMode,
-		KnowledgeBaseID: req.KnowledgeBaseID,
-		Credentials:     req.Credentials,
-		Enabled:         true,
+		TenantID:    tenantID,
+		AgentID:     agentID,
+		Platform:    req.Platform,
+		Name:        req.Name,
+		Mode:        req.Mode,
+		OutputMode:  req.OutputMode,
+		Locale:      locale,
+		SessionMode: req.SessionMode,
+		Credentials: im.Credentials(req.Credentials),
+		Enabled:     true,
+	}
+	// The route guard passes an agent it cannot find in this workspace; both
+	// the agent and the file-saving KB must belong to the channel's workspace.
+	if err := h.imService.SetChannelAgentID(c.Request.Context(), channel, agentID); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "agent not found"})
+		return
+	}
+	if err := h.imService.SetChannelKnowledgeBaseID(c.Request.Context(), channel, req.KnowledgeBaseID); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "knowledge base not found"})
+		return
 	}
 	if req.Enabled != nil {
 		channel.Enabled = *req.Enabled
@@ -111,8 +131,8 @@ func (h *IMHandler) CreateIMChannel(c *gin.Context) {
 			channel.OutputMode = "stream"
 		}
 	}
-	if channel.Credentials == nil {
-		channel.Credentials = types.JSON("{}")
+	if im.IsEmptyOrNullCredentials(channel.Credentials) {
+		channel.Credentials = im.Credentials("{}")
 	}
 
 	if err := h.imService.CreateChannel(channel); err != nil {
@@ -125,7 +145,7 @@ func (h *IMHandler) CreateIMChannel(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"data": channel})
+	c.JSON(http.StatusOK, gin.H{"data": im.SummarizeIMChannel(*channel)})
 }
 
 // ListIMChannels lists all IM channels for an agent.
@@ -174,13 +194,13 @@ func (h *IMHandler) ListAllIMChannels(c *gin.Context) {
 //
 // UpdateIMChannel godoc
 // @Summary      更新 IM 渠道
-// @Description  更新指定 IM 渠道的名称、模式、知识库、凭证或启用状态
+// @Description  更新指定 IM 渠道的名称、模式、回复语言、知识库、凭证或启用状态
 // @Tags         IM 渠道
 // @Accept       json
 // @Produce      json
 // @Param        id       path      string                  true  "渠道 ID"
-// @Param        request  body      map[string]interface{}  true  "更新字段（name/mode/output_mode/knowledge_base_id/credentials/enabled）"
-// @Success      200      {object}  map[string]interface{}  "更新后的渠道"
+// @Param        request  body      map[string]interface{}  true  "更新字段（含 locale）"
+// @Success      200      {object}  handler.UpdateIMChannelResponse  "更新后的渠道"
 // @Failure      400      {object}  map[string]interface{}  "请求参数错误"
 // @Failure      404      {object}  map[string]interface{}  "渠道不存在"
 // @Security     Bearer
@@ -209,6 +229,7 @@ func (h *IMHandler) UpdateIMChannel(c *gin.Context) {
 		Name            *string    `json:"name"`
 		Mode            *string    `json:"mode"`
 		OutputMode      *string    `json:"output_mode"`
+		Locale          *string    `json:"locale"`
 		SessionMode     *string    `json:"session_mode"`
 		KnowledgeBaseID *string    `json:"knowledge_base_id"`
 		Credentials     types.JSON `json:"credentials"`
@@ -220,6 +241,7 @@ func (h *IMHandler) UpdateIMChannel(c *gin.Context) {
 		return
 	}
 
+	originalMode := channel.Mode
 	if req.Name != nil {
 		channel.Name = *req.Name
 	}
@@ -229,14 +251,34 @@ func (h *IMHandler) UpdateIMChannel(c *gin.Context) {
 	if req.OutputMode != nil {
 		channel.OutputMode = *req.OutputMode
 	}
+	if req.Locale != nil {
+		locale, err := normalizeIMLocale(*req.Locale)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		channel.Locale = locale
+	}
 	if req.SessionMode != nil {
 		channel.SessionMode = *req.SessionMode
 	}
 	if req.KnowledgeBaseID != nil {
-		channel.KnowledgeBaseID = *req.KnowledgeBaseID
+		ctx := c.Request.Context()
+		if err := h.imService.SetChannelKnowledgeBaseID(ctx, channel, *req.KnowledgeBaseID); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "knowledge base not found"})
+			return
+		}
 	}
+	credentialsUpdated := false
 	if req.Credentials != nil {
-		channel.Credentials = req.Credentials
+		if err := im.ValidateCredentialsJSON(req.Credentials); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if !im.IsEmptyCredentialsObject(req.Credentials) {
+			channel.Credentials = im.Credentials(req.Credentials)
+			credentialsUpdated = true
+		}
 	}
 	if req.Enabled != nil {
 		channel.Enabled = *req.Enabled
@@ -252,17 +294,38 @@ func (h *IMHandler) UpdateIMChannel(c *gin.Context) {
 		}
 	}
 
-	if err := h.imService.UpdateChannel(channel); err != nil {
-		logger.Errorf(c.Request.Context(), "[IM] Update channel failed: %v", err)
-		if strings.HasPrefix(err.Error(), "duplicate_bot:") {
-			c.JSON(http.StatusConflict, gin.H{"error": strings.TrimPrefix(err.Error(), "duplicate_bot: ")})
+	var updateErr error
+	if credentialsUpdated {
+		updateErr = h.imService.UpdateChannel(channel)
+	} else {
+		updateErr = h.imService.UpdateChannelMetadata(channel, channel.Mode != originalMode)
+	}
+	if updateErr != nil {
+		logger.Errorf(c.Request.Context(), "[IM] Update channel failed: %v", updateErr)
+		if errors.Is(updateErr, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "channel not found"})
+			return
+		}
+		if strings.HasPrefix(updateErr.Error(), "duplicate_bot:") {
+			c.JSON(http.StatusConflict, gin.H{"error": strings.TrimPrefix(updateErr.Error(), "duplicate_bot: ")})
 			return
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update channel"})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"data": channel})
+	c.JSON(http.StatusOK, gin.H{"data": im.SummarizeIMChannel(*channel)})
+}
+
+func normalizeIMLocale(locale string) (string, error) {
+	locale = strings.TrimSpace(locale)
+	if locale == "" {
+		return "", nil
+	}
+	if normalized := types.NormalizeSupportedLocale(locale); normalized != "" {
+		return normalized, nil
+	}
+	return "", errors.New("locale must be one of: 'en-US', 'ja-JP', 'ko-KR', 'ru-RU', 'zh-CN', 'zh-TW'")
 }
 
 // DeleteIMChannel deletes an IM channel.
@@ -273,7 +336,7 @@ func (h *IMHandler) UpdateIMChannel(c *gin.Context) {
 // @Tags         IM 渠道
 // @Produce      json
 // @Param        id   path      string                  true  "渠道 ID"
-// @Success      200  {object}  map[string]interface{}  "success: true"
+// @Success      200  {object}  handler.SuccessResponse  "success: true"
 // @Failure      400  {object}  map[string]interface{}  "请求参数错误"
 // @Failure      404  {object}  map[string]interface{}  "渠道不存在"
 // @Security     Bearer
@@ -308,7 +371,7 @@ func (h *IMHandler) DeleteIMChannel(c *gin.Context) {
 // @Tags         IM 渠道
 // @Produce      json
 // @Param        id   path      string                  true  "渠道 ID"
-// @Success      200  {object}  map[string]interface{}  "更新后的渠道"
+// @Success      200  {object}  handler.UpdateIMChannelResponse  "更新后的渠道"
 // @Failure      400  {object}  map[string]interface{}  "请求参数错误"
 // @Failure      404  {object}  map[string]interface{}  "渠道不存在"
 // @Security     Bearer
@@ -329,11 +392,15 @@ func (h *IMHandler) ToggleIMChannel(c *gin.Context) {
 
 	channel, err := h.imService.ToggleChannel(channelID, tenantID)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "channel not found"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to toggle channel"})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"data": channel})
+	c.JSON(http.StatusOK, gin.H{"data": im.SummarizeIMChannel(*channel)})
 }
 
 func writeIMCallbackACK(c *gin.Context, platform string) {
@@ -389,6 +456,16 @@ func (h *IMHandler) IMCallback(c *gin.Context) {
 		}
 		logger.Errorf(ctx, "[IM] Channel unavailable for callback %s: %v", channelID, err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "channel not available"})
+		return
+	}
+
+	defaultMode := "websocket"
+	if channel.Platform == "mattermost" || channel.Platform == "yunzhijia" {
+		defaultMode = "webhook"
+	}
+	if im.ResolveMode(channel, defaultMode) != "webhook" ||
+		channel.Platform == "qqbot" || channel.Platform == "wechat" || channel.Platform == "dingtalk" {
+		c.JSON(http.StatusForbidden, gin.H{"error": "HTTP callbacks are disabled for this channel"})
 		return
 	}
 

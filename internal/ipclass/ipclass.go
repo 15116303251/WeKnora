@@ -159,6 +159,11 @@ func IsPublic(ip net.IP) bool {
 }
 
 func classifyIPv6(ip net.IP) (Class, string) {
+	// RFC 8215 local-use translation prefix. Its embedded IPv4 layout is
+	// deployment-specific, so none of it is safe as a public destination.
+	if ip[0] == 0 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b && ip[4] == 0 && ip[5] == 1 {
+		return Translated, "local-use NAT64 translation address"
+	}
 	// fec0::/10, deprecated site-local. IsPrivate stops at fc00::/7.
 	if ip[0] == 0xfe && ip[1]&0xc0 == 0xc0 {
 		return SiteLocalIPv6, "site-local IPv6 address"
@@ -197,6 +202,12 @@ func embeddedIPv4(ip net.IP) (net.IP, string) {
 	case ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b &&
 		isZeros(ip[4:12]):
 		return net.IP(ip[12:16]), "NAT64 embedded"
+	// IPv4-translated, ::ffff:0:a.b.c.d (RFC 2765). To4 recognises only
+	// ::ffff:a.b.c.d, so this spelling arrives with the 0xffff at bytes 8-9
+	// instead of 10-11 and a further zero group before the payload.
+	case isZeros(ip[0:8]) && ip[8] == 0xff && ip[9] == 0xff &&
+		isZeros(ip[10:12]):
+		return net.IP(ip[12:16]), "IPv4-translated embedded"
 	// IPv4-compatible ::a.b.c.d, deprecated by RFC 4291. ::ffff:a.b.c.d never
 	// reaches here (To4 handles it), and :: and ::1 are already classified.
 	case isZeros(ip[0:12]):

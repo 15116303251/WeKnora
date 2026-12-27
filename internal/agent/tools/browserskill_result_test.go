@@ -59,8 +59,41 @@ func TestBrowserOperationResultsAndRecovery(t *testing.T) {
 	}
 }
 
+func TestBrowserCooperationWaitRequiresPendingReceipt(t *testing.T) {
+	ctx := context.WithValue(t.Context(), types.TenantIDContextKey, uint64(7))
+	ctx = context.WithValue(ctx, types.UserIDContextKey, "alice")
+	for _, tc := range []struct {
+		action, receipt string
+		pending         bool
+	}{
+		{"wait", `{"ready":false}`, true},
+		{"wait", `{"ready":true}`, false},
+		{"wait", `{}`, false},
+		{"wait", `{"ready":"false"}`, false},
+		{"status", `{"ready":false}`, false},
+		{"sync", `{"observation":{"ready":false}}`, false},
+	} {
+		tool := NewBrowserSkillTool(nil, browserskill.Scope{Tenant: 7, User: "alice"}, "chat")
+		tool.manager = &browserLifecycleManager{response: json.RawMessage(tc.receipt)}
+		res, err := tool.Execute(ctx, json.RawMessage(`{"method":"cooperate","action":"`+tc.action+`"}`))
+		require.NoError(t, err)
+		require.True(t, res.Success, res.Error)
+		require.Equal(t, tc.pending, res.WaitPending, "%+v", tc)
+		require.Equal(t, tc.receipt, res.Output)
+	}
+}
+
 func TestBrowserErrorRecoveryHints(t *testing.T) {
 	for _, tc := range []struct{ method, code, data, hint string }{
+		{"tab_close", "permission_denied", `{"reason":"last_tab_requires_placeholder"}`, "The close was not sent"},
+		{"click", "permission_denied", `{"reason":"cooperation_sync_required"}`, "action:sync"},
+		{"cooperate", "permission_denied", `{"reason":"page_load_failed","effect_state":"none"}`, "navigate_back"},
+		{"navigate", "permission_denied", `{"reason":"uncertain_prior_effect","effect_state":"none"}`, "action:sync"},
+		{"click", "dialog_pending", `{"reason":"dialog_pending"}`, "Do not replay"},
+		{"click", "permission_denied", `{"reason":"control_context_invalid"}`, "actual context_id"},
+		{"evaluate", "permission_denied", `{"reason":"observation_required"}`, "observation_id"},
+		{"click", "permission_denied", `{"reason":"human_intervention"}`, "action:wait"},
+		{"click", "permission_denied", `{"reason":"precondition_failed"}`, "Do not drop the expectation"},
 		{"click", "not_found", `{"reason":"ref_not_found"}`, "fresh ref"},
 		{"click", "permission_denied", `{"reason":"element_not_visible"}`, "active dialog/menu"},
 		{"fill", "cdp_failed", `{"reason":"fill_value_mismatch"}`, "remaining difference"},
@@ -107,13 +140,20 @@ func TestBrowserRPCFailureReachesModelAndAllowsFreshObservation(t *testing.T) {
 	require.True(t, fresh.Success)
 	require.Equal(t, 2, manager.calls)
 	invalid, err := registry.ExecuteTool(
-		ctx, "local_browser", json.RawMessage(`{"method":"observe","max_text_chars":3000}`),
+		ctx, "local_browser", json.RawMessage(`{"method":"observe","max_tokens":750}`),
 	)
 	require.NoError(t, err)
 	require.False(t, invalid.Success)
 	require.Contains(t, invalid.Error, "allowed fields:")
-	require.Contains(t, invalid.Error, "max_tokens")
+	require.Contains(t, invalid.Error, "max_text_chars")
 	require.Equal(t, 2, manager.calls, "invalid method fields must fail before dispatch")
+	capped, err := registry.ExecuteTool(
+		ctx, "local_browser", json.RawMessage(`{"method":"observe","max_text_chars":3000}`),
+	)
+	require.NoError(t, err)
+	require.True(t, capped.Success)
+	require.Equal(t, map[string]any{"max_tokens": 750}, manager.params)
+	require.Equal(t, 3, manager.calls)
 }
 
 func TestNavigationTimeoutRetainsTask(t *testing.T) {
@@ -130,4 +170,49 @@ func TestNavigationTimeoutRetainsTask(t *testing.T) {
 	t.Logf("success=%v retained=%v output=%s", result.Success, manager.retained, result.Output)
 	require.False(t, result.Success, "navigation that did not reach requested phase must not count as completed")
 	require.Equal(t, []bool{true}, manager.retained, "unfinished navigation should retain pages")
+}
+
+func TestEvaluateTopLevelReturnRecovery(t *testing.T) {
+	tool := NewBrowserSkillTool(nil, browserskill.Scope{}, "chat")
+	raw := json.RawMessage(`{"ok":false,"error":{"text":"SyntaxError: Illegal return statement"}}`)
+	result := tool.interpretResult("evaluate", raw)
+	require.False(t, result.Success)
+	require.Contains(t, result.Error, "IIFE")
+	require.Contains(t, result.Error, "before repeating mutations")
+	require.JSONEq(t, string(raw), result.Output)
+}
+
+func TestBorrowRecoveryDoesNotConfuseResumeWithApproval(t *testing.T) {
+	for _, message := range []string{
+		"tab_select: borrow this tab before controlling it remotely",
+		"Authorize this tab with tab_borrow before reading or operating it",
+	} {
+		hint := browserRecoveryHint("tab_select", &browserskill.RPCError{Code: "permission_denied", Message: message})
+		require.Contains(t, hint, "call tab_borrow once")
+		require.Contains(t, hint, "before borrowing succeeds")
+	}
+	hint := browserRecoveryHint("tab_borrow", &browserskill.RPCError{
+		Code: "timeout", Message: "Timed out waiting for tab borrow confirmation",
+		Data: json.RawMessage(`{"reason":"confirmation_timeout"}`),
+	})
+	require.Contains(t, hint, "confirmation is no longer pending")
+	require.Contains(t, hint, "does not grant tab access")
+	require.Contains(t, hint, "After explicit resume")
+	require.Contains(t, hint, "Do not call request_help")
+	hint = browserRecoveryHint("tab_borrow", &browserskill.RPCError{
+		Code: "unsupported", Message: "No user tab can display the borrow confirmation",
+		Data: json.RawMessage(`{"reason":"confirmation_ui_unavailable"}`),
+	})
+	require.Contains(t, hint, "HTTP(S) page in a regular browser window")
+	require.Contains(t, hint, "Do not retry until a page is available")
+	hint = browserRecoveryHint("tab_borrow", &browserskill.RPCError{
+		Code: "invalid_params",
+		Message: "tab_borrow: tab 7 is not authorized and already lives in the Agent Window; " +
+			"move it to a regular browser window, then borrow it",
+	})
+	require.Contains(t, hint, "Ask the user to move")
+	require.Contains(t, hint, "navigate in an owned task tab")
+	// Unrelated permission denials must not suggest a way to borrow around them.
+	hint = browserRecoveryHint("click", &browserskill.RPCError{Code: "permission_denied", Message: "policy denied"})
+	require.NotContains(t, hint, "call tab_borrow")
 }

@@ -3,6 +3,8 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,7 +34,8 @@ CREATE TABLE IF NOT EXISTS task_pending_ops (
     payload     TEXT NOT NULL DEFAULT '{}',
     fail_count  INTEGER NOT NULL DEFAULT 0,
     enqueued_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    claimed_at  DATETIME
+    claimed_at  DATETIME,
+    claim_epoch INTEGER NOT NULL DEFAULT 0
 );
 `
 
@@ -53,6 +56,8 @@ CREATE TABLE IF NOT EXISTS task_dead_letters (
 
 const taskQueueKnowledgeBaseTestDDL = `
 CREATE TABLE IF NOT EXISTS knowledge_bases (
+    profile_config TEXT,
+    generated_profile TEXT,
     id         VARCHAR(64) PRIMARY KEY,
     tenant_id  INTEGER NOT NULL,
     deleted_at DATETIME
@@ -61,11 +66,14 @@ CREATE TABLE IF NOT EXISTS knowledge_bases (
 
 const taskQueueKnowledgeTestDDL = `
 CREATE TABLE IF NOT EXISTS knowledges (
+    profile TEXT,
     id                     VARCHAR(64) PRIMARY KEY,
     tenant_id              INTEGER NOT NULL,
     knowledge_base_id      VARCHAR(64) NOT NULL,
     parse_status           VARCHAR(32) NOT NULL,
     pending_subtasks_count INTEGER NOT NULL DEFAULT 0,
+    error_message          TEXT,
+    processed_at           DATETIME,
     updated_at             DATETIME,
     deleted_at             DATETIME
 );
@@ -98,6 +106,7 @@ func setupFinalizingPendingOpTest(t *testing.T) (*gorm.DB, interfaces.TaskPendin
 	repo := NewTaskPendingOpsRepository(db)
 	seeder, ok := repo.(interfaces.TaskPendingOpsFinalizingSeeder)
 	require.True(t, ok, "task pending repository must support atomic finalizing handoff")
+	require.NoError(t, db.AutoMigrate(&types.KnowledgeProcessingSpan{}))
 	require.NoError(t, db.Exec(taskQueueKnowledgeBaseTestDDL).Error)
 	require.NoError(t, db.Exec(taskQueueKnowledgeTestDDL).Error)
 	require.NoError(t, db.Exec(
@@ -115,7 +124,7 @@ func TestTaskPendingOps_SeedKnowledgeFinalizingWithPendingOpCommitsTogether(t *t
 	op := makePendingOp(types.TypeWikiIngest, types.TaskScopeKnowledgeBase, "kb-1", "ingest", "knowledge-1", []byte(`{}`))
 
 	promoted, err := seeder.SeedKnowledgeFinalizingWithPendingOp(
-		context.Background(), "knowledge-1", 3, op,
+		context.Background(), "knowledge-1", 3, 0, op,
 	)
 
 	require.NoError(t, err)
@@ -135,7 +144,7 @@ func TestTaskPendingOps_SeedKnowledgeFinalizingRollsBackWhenPendingOpInsertFails
 	op := makePendingOp(types.TypeWikiIngest, types.TaskScopeKnowledgeBase, "kb-1", "ingest", "knowledge-1", []byte(`{}`))
 
 	promoted, err := seeder.SeedKnowledgeFinalizingWithPendingOp(
-		context.Background(), "knowledge-1", 3, op,
+		context.Background(), "knowledge-1", 3, 0, op,
 	)
 
 	require.Error(t, err)
@@ -154,7 +163,7 @@ func TestTaskPendingOps_SeedKnowledgeFinalizingSkipsNonProcessingKnowledge(t *te
 	op := makePendingOp(types.TypeWikiIngest, types.TaskScopeKnowledgeBase, "kb-1", "ingest", "knowledge-1", []byte(`{}`))
 
 	promoted, err := seeder.SeedKnowledgeFinalizingWithPendingOp(
-		context.Background(), "knowledge-1", 3, op,
+		context.Background(), "knowledge-1", 3, 0, op,
 	)
 
 	require.NoError(t, err)
@@ -172,7 +181,7 @@ func TestTaskPendingOps_SeedKnowledgeFinalizingSkipsDeletedKnowledgeBase(t *test
 	op := makePendingOp(types.TypeWikiIngest, types.TaskScopeKnowledgeBase, "kb-1", "ingest", "knowledge-1", []byte(`{}`))
 
 	promoted, err := seeder.SeedKnowledgeFinalizingWithPendingOp(
-		context.Background(), "knowledge-1", 3, op,
+		context.Background(), "knowledge-1", 3, 0, op,
 	)
 
 	require.NoError(t, err)
@@ -233,8 +242,9 @@ func TestTaskPendingOps_Enqueue_RejectsMissingFields(t *testing.T) {
 }
 
 // TestTaskPendingOps_PeekBatch_ScopedAndOrdered verifies PeekBatch only
-// returns rows for the matching tuple, in id ASC order, and respects
-// the limit.
+// returns rows for the matching tuple, least-failed then id ASC (which
+// is insertion order when every row is still fail_count = 0), and
+// respects the limit.
 func TestTaskPendingOps_PeekBatch_ScopedAndOrdered(t *testing.T) {
 	db := setupTaskQueueTestDB(t)
 	repo := NewTaskPendingOpsRepository(db)
@@ -267,6 +277,37 @@ func TestTaskPendingOps_PeekBatch_ScopedAndOrdered(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Equal(t, "k6", got[0].DedupKey)
+}
+
+// TestTaskPendingOps_PeekBatch_PrefersLeastFailed is the Lite-mode twin
+// of TestTaskPendingOps_ClaimBatch_PrefersLeastFailed: peekPendingList
+// still uses PeekBatch, and a retried row keeps its original (lowest)
+// id, so a pure id sort would starve never-attempted work the same way.
+func TestTaskPendingOps_PeekBatch_PrefersLeastFailed(t *testing.T) {
+	db := setupTaskQueueTestDB(t)
+	repo := NewTaskPendingOpsRepository(db)
+	ctx := context.Background()
+
+	hot := makePendingOp("wiki:ingest", "knowledge_base", "kb", "ingest", "hot", nil)
+	require.NoError(t, repo.Enqueue(ctx, hot))
+	require.NoError(t, repo.Enqueue(ctx,
+		makePendingOp("wiki:ingest", "knowledge_base", "kb", "ingest", "fresh", nil)))
+
+	_, err := repo.IncrFailCount(ctx, hot.ID)
+	require.NoError(t, err)
+
+	next, err := repo.PeekBatch(ctx, "wiki:ingest", "knowledge_base", "kb", 1)
+	require.NoError(t, err)
+	require.Len(t, next, 1)
+	assert.Equal(t, "fresh", next[0].DedupKey,
+		"a retried document must not starve a never-attempted one")
+
+	both, err := repo.PeekBatch(ctx, "wiki:ingest", "knowledge_base", "kb", 2)
+	require.NoError(t, err)
+	require.Len(t, both, 2)
+	assert.Equal(t, "fresh", both[0].DedupKey)
+	assert.Equal(t, "hot", both[1].DedupKey,
+		"a retried document must still be returned after untried work")
 }
 
 // TestTaskPendingOps_DeleteByIDs_RemovesOnlyTargets verifies the
@@ -348,19 +389,38 @@ func TestTaskPendingOps_DeleteByScope_RejectsMissingScope(t *testing.T) {
 func TestTaskPendingOps_EnqueueIfKnowledgeBaseActive(t *testing.T) {
 	db := setupTaskQueueTestDB(t)
 	require.NoError(t, db.Exec(`CREATE TABLE knowledge_bases (
+    profile_config TEXT,
+    generated_profile TEXT,
 		id VARCHAR(64) PRIMARY KEY,
 		tenant_id INTEGER NOT NULL,
 		deleted_at DATETIME
 	)`).Error)
 	require.NoError(t, db.Exec(
-		"INSERT INTO knowledge_bases (id, tenant_id, deleted_at) VALUES (?, ?, NULL), (?, ?, ?)",
-		"kb-active", 1, "kb-deleted", 1, time.Now(),
+		"INSERT INTO knowledge_bases (id, tenant_id, deleted_at) VALUES (?, ?, NULL), (?, ?, ?), (?, ?, NULL)",
+		"kb-active", 1, "kb-deleted", 1, time.Now(), "kb-t2", 2,
+	).Error)
+	require.NoError(t, db.Exec(`CREATE TABLE tenants (
+		id INTEGER PRIMARY KEY,
+		deleted_at DATETIME
+	)`).Error)
+	require.NoError(t, db.Exec(
+		"INSERT INTO tenants (id, deleted_at) VALUES (?, NULL), (?, ?)",
+		1, 2, time.Now(),
 	).Error)
 
 	repo := NewTaskPendingOpsRepository(db)
 	guard, ok := repo.(interfaces.TaskPendingOpsKnowledgeBaseGuard)
 	require.True(t, ok)
+	liveness, ok := repo.(interfaces.TaskPendingOpsTenantLiveness)
+	require.True(t, ok, "task pending repository must expose tenant liveness for wiki task guards")
 	ctx := context.Background()
+
+	activeTenant, err := liveness.HasActiveTenant(ctx, 1)
+	require.NoError(t, err)
+	assert.True(t, activeTenant)
+	deletedTenant, err := liveness.HasActiveTenant(ctx, 2)
+	require.NoError(t, err)
+	assert.False(t, deletedTenant)
 
 	accepted, err := guard.EnqueueIfKnowledgeBaseActive(ctx,
 		makePendingOp(types.TypeWikiIngest, types.TaskScopeKnowledgeBase, "kb-active", "ingest", "active", nil))
@@ -386,6 +446,10 @@ func TestTaskPendingOps_EnqueueIfKnowledgeBaseActive(t *testing.T) {
 		{name: "tenant mismatch", op: &types.TaskPendingOp{
 			TenantID: 2, TaskType: types.TypeWikiIngest, Scope: types.TaskScopeKnowledgeBase,
 			ScopeID: "kb-active", Op: "ingest", DedupKey: "wrong-tenant",
+		}},
+		{name: "deleted tenant with live KB", op: &types.TaskPendingOp{
+			TenantID: 2, TaskType: types.TypeWikiIngest, Scope: types.TaskScopeKnowledgeBase,
+			ScopeID: "kb-t2", Op: "ingest", DedupKey: "deleted-tenant",
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -524,6 +588,126 @@ func TestTaskPendingOps_ClaimBatch_MarksAndReturnsDisjoint(t *testing.T) {
 	third, err := repo.ClaimBatch(ctx, "wiki:ingest", "knowledge_base", "kb", 10, stale)
 	require.NoError(t, err)
 	assert.Len(t, third, 0)
+}
+
+// The second claim can start with an old snapshot and lock the anchor after
+// the first claimant commits. It must continue to the next eligible document.
+func TestTaskPendingOps_ClaimBatch_SkipsAnchorClaimedAfterSnapshot(t *testing.T) {
+	db := wikiProgressTestDB(t, "postgres")
+	repo := NewTaskPendingOpsRepository(db)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	for _, key := range []string{"first", "second"} {
+		require.NoError(t, repo.Enqueue(ctx,
+			makePendingOp("wiki:ingest", "knowledge_base", "kb", "ingest", key, nil)))
+	}
+	writer := db.WithContext(ctx).Begin()
+	require.NoError(t, writer.Error)
+	defer func() { _ = writer.Rollback().Error }()
+	var writerPID int
+	require.NoError(t, writer.Raw("SELECT pg_backend_pid()").Scan(&writerPID).Error)
+	require.NoError(t, writer.Exec("SELECT pg_advisory_xact_lock(?)", writerPID).Error)
+	require.NoError(t, writer.Exec(
+		"UPDATE task_pending_ops SET claimed_at = NOW() WHERE dedup_key = 'first'").Error)
+
+	// Pause the real anchor SELECT after it takes its PostgreSQL snapshot.
+	const callbackName = "test:wait-for-claim-writer"
+	const anchorOrder = "\nORDER BY fail_count ASC, id ASC"
+	callbacks := db.Callback().Row()
+	require.NoError(t, callbacks.Before("gorm:row").Register(callbackName, func(tx *gorm.DB) {
+		where, order, found := strings.Cut(tx.Statement.SQL.String(), anchorOrder)
+		if !found || !strings.Contains(order, "FOR UPDATE SKIP LOCKED") {
+			return
+		}
+		tx.Statement.SQL.Reset()
+		fmt.Fprintf(&tx.Statement.SQL, "%s\nAND (SELECT 1 FROM pg_advisory_xact_lock(%d)) = 1%s%s",
+			where, writerPID, anchorOrder, order)
+	}))
+	t.Cleanup(func() { require.NoError(t, callbacks.Remove(callbackName)) })
+
+	type claimResult struct {
+		rows []*types.TaskPendingOp
+		err  error
+	}
+	result := make(chan claimResult, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rows, err := repo.ClaimBatch(ctx, "wiki:ingest", "knowledge_base", "kb", 1, time.Now().Add(-time.Hour))
+		result <- claimResult{rows: rows, err: err}
+	}()
+	defer func() {
+		cancel()
+		_ = writer.Rollback().Error
+		<-done
+	}()
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		var blocked bool
+		require.NoError(check, db.WithContext(ctx).Raw(
+			"SELECT EXISTS (SELECT 1 FROM pg_stat_activity "+
+				"WHERE wait_event = 'advisory' AND ? = ANY(pg_blocking_pids(pid)))",
+			writerPID,
+		).Scan(&blocked).Error)
+		require.True(check, blocked, "claim has not acquired a snapshot and reached the test gate")
+	}, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, writer.Commit().Error)
+
+	select {
+	case claim := <-result:
+		require.NoError(t, claim.err)
+		require.Len(t, claim.rows, 1)
+		require.Equal(t, "second", claim.rows[0].DedupKey)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+// TestTaskPendingOps_ClaimBatch_PrefersLeastFailed guards the starvation fix.
+// A retried document keeps its ORIGINAL id — requeueFailedOps releases the
+// claim rather than moving the row, so the fail_count budget keeps counting
+// down — which under a pure `id ASC` ordering let it park at the head of the
+// queue while never-attempted documents sat behind it. Observed on a real
+// 87-document KB: four re-run documents held the head and all forty
+// never-started ones waited. Selection must drain untried work first, without
+// stranding a document that keeps failing.
+func TestTaskPendingOps_ClaimBatch_PrefersLeastFailed(t *testing.T) {
+	db := setupTaskQueueTestDB(t)
+	repo := NewTaskPendingOpsRepository(db)
+	ctx := context.Background()
+
+	// "hot" is enqueued FIRST, so it owns the lowest id.
+	require.NoError(t, repo.Enqueue(ctx,
+		makePendingOp("wiki:ingest", "knowledge_base", "kb", "ingest", "hot", nil)))
+	require.NoError(t, repo.Enqueue(ctx,
+		makePendingOp("wiki:ingest", "knowledge_base", "kb", "ingest", "fresh", nil)))
+
+	stale := time.Now().Add(-time.Hour)
+
+	// Replay the retry path on "hot": claim it, bump fail_count, release it
+	// back to the pool exactly as requeueFailedOps does.
+	first, err := repo.ClaimBatch(ctx, "wiki:ingest", "knowledge_base", "kb", 1, stale)
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	require.Equal(t, "hot", first[0].DedupKey)
+	_, err = repo.IncrFailCount(ctx, first[0].ID)
+	require.NoError(t, err)
+	require.NoError(t, repo.ReleaseByIDs(ctx, []int64{first[0].ID}))
+
+	// "hot" holds the lower id but has a failure on record; the
+	// never-attempted document must be selected ahead of it.
+	next, err := repo.ClaimBatch(ctx, "wiki:ingest", "knowledge_base", "kb", 1, stale)
+	require.NoError(t, err)
+	require.Len(t, next, 1)
+	assert.Equal(t, "fresh", next[0].DedupKey,
+		"a retried document must not starve a never-attempted one")
+
+	// The retried document still gets its turn once nothing fresher remains.
+	last, err := repo.ClaimBatch(ctx, "wiki:ingest", "knowledge_base", "kb", 1, stale)
+	require.NoError(t, err)
+	require.Len(t, last, 1)
+	assert.Equal(t, "hot", last[0].DedupKey,
+		"a retried document must eventually be picked up, not stranded")
 }
 
 // TestTaskPendingOps_ClaimBatch_KeepsSameKeyTogether verifies the
@@ -834,4 +1018,252 @@ func TestTaskDeadLetter_DeleteByID_IsIdempotent(t *testing.T) {
 	rows, _, err := repo.ListByScope(ctx, "knowledge_base", "kb", "", 10)
 	require.NoError(t, err)
 	assert.Len(t, rows, 0)
+}
+
+func setupDrainTest(t *testing.T) (*gorm.DB, interfaces.TaskPendingOpsRepository, interfaces.TaskPendingOpsDrainer) {
+	t.Helper()
+	db := setupTaskQueueTestDB(t)
+	require.NoError(t, db.Exec(taskQueueKnowledgeTestDDL).Error)
+	repo := NewTaskPendingOpsRepository(db)
+	drainer, ok := repo.(interfaces.TaskPendingOpsDrainer)
+	require.True(t, ok)
+	return db, repo, drainer
+}
+
+func insertFinalizingKnowledge(t *testing.T, db *gorm.DB, id string, pending int) {
+	t.Helper()
+	require.NoError(t, db.Exec(
+		`INSERT INTO knowledges (id, tenant_id, knowledge_base_id, parse_status, pending_subtasks_count)
+		 VALUES (?, 1, 'kb-1', ?, ?)`, id, types.ParseStatusFinalizing, pending,
+	).Error)
+}
+
+func wikiLane(scopeID, op, dedup string) *types.TaskPendingOp {
+	return makePendingOp(types.TypeWikiIngest, types.TaskScopeKnowledgeBase, scopeID, op, dedup, []byte(`{}`))
+}
+
+// Draining releases each drained document's slot once, and leaves alone any
+// document a live batch holds, even through an unclaimed row of its own.
+func TestTaskPendingOps_DrainUnclaimedAndReleaseSparesLiveDocuments(t *testing.T) {
+	db, repo, drainer := setupDrainTest(t)
+	ctx := context.Background()
+	for _, op := range []*types.TaskPendingOp{
+		wikiLane("kb-1", "ingest", "k-unclaimed"),
+		wikiLane("kb-1", "ingest", "k-unclaimed"),
+		wikiLane("kb-1", "ingest", "k-stale"),
+		wikiLane("kb-1", "ingest", "k-live"),
+		wikiLane("kb-1", "ingest", "k-live"), // enqueued after the live claim
+		wikiLane("kb-1", "retract", "k-retract-live"),
+		wikiLane("kb-1", "ingest", "k-retract-live"),
+		wikiLane("kb-1", "retract", "k-retract"),
+		wikiLane("kb-2", "ingest", "k-other-kb"),
+	} {
+		require.NoError(t, repo.Enqueue(ctx, op))
+	}
+	staleBefore := time.Now().UTC().Add(-time.Hour)
+	claim := func(where string, at time.Time) {
+		require.NoError(t, db.Exec(`UPDATE task_pending_ops SET claimed_at = ? WHERE `+where, at.UTC()).Error)
+	}
+	claim(`dedup_key = 'k-stale'`, staleBefore.Add(-time.Minute))
+	claim(`id = (SELECT MIN(id) FROM task_pending_ops WHERE dedup_key = 'k-live')`, time.Now().UTC())
+	claim(`dedup_key = 'k-retract-live' AND op = 'retract'`, time.Now().UTC())
+	insertFinalizingKnowledge(t, db, "k-unclaimed", 1)
+	insertFinalizingKnowledge(t, db, "k-stale", 2)
+	insertFinalizingKnowledge(t, db, "k-live", 1)
+	insertFinalizingKnowledge(t, db, "k-retract-live", 1)
+
+	keys, err := drainer.DrainUnclaimedAndRelease(ctx, types.TypeWikiIngest, types.TaskScopeKnowledgeBase, "kb-1",
+		"ingest", staleBefore)
+
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"k-unclaimed", "k-stale"}, keys)
+	var left []string
+	require.NoError(t, db.Model(&types.TaskPendingOp{}).Order("dedup_key").Pluck("dedup_key", &left).Error)
+	assert.Equal(t, []string{"k-live", "k-live", "k-other-kb", "k-retract", "k-retract-live", "k-retract-live"}, left)
+
+	type row struct {
+		ID                   string
+		ParseStatus          string
+		PendingSubtasksCount int
+	}
+	var rows []row
+	require.NoError(t, db.Raw(
+		`SELECT id, parse_status, pending_subtasks_count FROM knowledges ORDER BY id`,
+	).Scan(&rows).Error)
+	assert.Equal(t, []row{
+		{ID: "k-live", ParseStatus: types.ParseStatusFinalizing, PendingSubtasksCount: 1},
+		{ID: "k-retract-live", ParseStatus: types.ParseStatusFinalizing, PendingSubtasksCount: 1},
+		{ID: "k-stale", ParseStatus: types.ParseStatusFinalizing, PendingSubtasksCount: 1},
+		{ID: "k-unclaimed", ParseStatus: types.ParseStatusCompleted, PendingSubtasksCount: 0},
+	}, rows)
+}
+
+// A failed release rolls the delete back, so the retry still finds the ops.
+func TestTaskPendingOps_DrainUnclaimedAndReleaseRollsBackOnReleaseFailure(t *testing.T) {
+	db, repo, drainer := setupDrainTest(t)
+	ctx := context.Background()
+	require.NoError(t, repo.Enqueue(ctx, wikiLane("kb-1", "ingest", "k-1")))
+	require.NoError(t, db.Exec(`DROP TABLE knowledges`).Error)
+
+	keys, err := drainer.DrainUnclaimedAndRelease(ctx, types.TypeWikiIngest, types.TaskScopeKnowledgeBase, "kb-1",
+		"ingest", time.Now().Add(-time.Hour))
+
+	require.Error(t, err)
+	assert.Empty(t, keys)
+	var count int64
+	require.NoError(t, db.Model(&types.TaskPendingOp{}).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+}
+
+func TestTaskPendingOps_DiscardUnclaimedPreservesLiveKeys(t *testing.T) {
+	db := setupTaskQueueTestDB(t)
+	repo := NewTaskPendingOpsRepository(db)
+	discarder, ok := repo.(interfaces.TaskPendingOpsDiscarder)
+	require.True(t, ok)
+	ctx := context.Background()
+	for _, op := range []*types.TaskPendingOp{
+		wikiLane("kb-1", "retract", "k-unclaimed"),
+		wikiLane("kb-1", "ingest", "k-unclaimed"),
+		wikiLane("kb-1", "retract", "k-stale"),
+		wikiLane("kb-1", "retract", "k-live"),
+		wikiLane("kb-1", "ingest", "k-live"),
+		wikiLane("kb-1", "ingest", "k-other-op"),
+		wikiLane("kb-2", "retract", "k-other-kb"),
+	} {
+		require.NoError(t, repo.Enqueue(ctx, op))
+	}
+	staleBefore := time.Now().UTC().Add(-time.Hour)
+	require.NoError(t, db.Exec(
+		`UPDATE task_pending_ops SET claimed_at = ? WHERE dedup_key = 'k-stale'`,
+		staleBefore.Add(-time.Minute),
+	).Error)
+	require.NoError(t, db.Exec(
+		`UPDATE task_pending_ops SET claimed_at = ? WHERE dedup_key = 'k-live' AND op = 'retract'`,
+		time.Now().UTC(),
+	).Error)
+
+	require.NoError(t, discarder.DiscardUnclaimed(
+		ctx, types.TypeWikiIngest, types.TaskScopeKnowledgeBase, "kb-1", "retract", staleBefore,
+	))
+
+	var rows []types.TaskPendingOp
+	require.NoError(t, db.Where("task_type = ? AND scope = ?", types.TypeWikiIngest, types.TaskScopeKnowledgeBase).
+		Order("scope_id, id").Find(&rows).Error)
+	var got []string
+	for _, row := range rows {
+		got = append(got, row.ScopeID+"/"+row.Op+"/"+row.DedupKey)
+	}
+	assert.Equal(t, []string{
+		"kb-1/ingest/k-unclaimed",
+		"kb-1/retract/k-live",
+		"kb-1/ingest/k-live",
+		"kb-1/ingest/k-other-op",
+		"kb-2/retract/k-other-kb",
+	}, got)
+
+	assert.Error(t, discarder.DiscardUnclaimed(ctx, "", types.TaskScopeKnowledgeBase, "kb-1", "retract", staleBefore))
+}
+
+func TestTaskPendingOps_ClaimableCountMatchesClaimBatch(t *testing.T) {
+	db := setupTaskQueueTestDB(t)
+	repo := NewTaskPendingOpsRepository(db)
+	counter := repo.(interfaces.TaskPendingOpsClaimableCounter)
+	ctx := context.Background()
+	staleBefore := time.Now().UTC().Add(-time.Hour)
+	for _, key := range []string{"ready", "ready", "stale", "stale", "busy", "busy"} {
+		require.NoError(t, repo.Enqueue(ctx,
+			makePendingOp("wiki:ingest", "knowledge_base", "kb-1", "ingest", key, nil)))
+	}
+	require.NoError(t, db.Model(&types.TaskPendingOp{}).Where("dedup_key = ?", "stale").
+		Update("claimed_at", staleBefore.Add(-time.Second)).Error)
+	require.NoError(t, db.Model(&types.TaskPendingOp{}).Where("dedup_key = ?", "busy").
+		Update("claimed_at", time.Now().UTC()).Error)
+	// An unclaimed late sibling of a busy key is not eligible on its own.
+	require.NoError(t, repo.Enqueue(ctx,
+		makePendingOp("wiki:ingest", "knowledge_base", "kb-1", "retract", "busy", nil)))
+	// Identical keys in another tuple must not exclude the ready document.
+	other := makePendingOp("wiki:ingest", "knowledge_base", "other-kb", "ingest", "ready", nil)
+	require.NoError(t, repo.Enqueue(ctx, other))
+	require.NoError(t, db.Model(&types.TaskPendingOp{}).Where("scope_id = ?", "other-kb").
+		Update("claimed_at", time.Now().UTC()).Error)
+	n, err := counter.ClaimableCount(ctx, "wiki:ingest", "knowledge_base", "kb-1", staleBefore)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), n)
+	rows, err := repo.ClaimBatch(ctx, "wiki:ingest", "knowledge_base", "kb-1", 2, staleBefore)
+	require.NoError(t, err)
+	require.Len(t, rows, 4)
+	keys := map[string]bool{}
+	for _, row := range rows {
+		keys[row.DedupKey] = true
+	}
+	require.Len(t, keys, int(n))
+	n, err = counter.ClaimableCount(ctx, "wiki:ingest", "knowledge_base", "kb-1", staleBefore)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	pending, err := repo.PendingCount(ctx, "wiki:ingest", "knowledge_base", "kb-1")
+	require.NoError(t, err)
+	require.Equal(t, int64(7), pending, "crash recovery must still see claimed rows")
+}
+
+func TestTaskPendingOps_EnqueueBatchIfKnowledgeBaseActive(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollback=%v", fail), func(t *testing.T) {
+			db := setupTaskQueueTestDB(t)
+			require.NoError(t, db.Exec(taskQueueKnowledgeBaseTestDDL).Error)
+			require.NoError(t, db.Exec("CREATE TABLE tenants (id INTEGER PRIMARY KEY, deleted_at DATETIME)").Error)
+			require.NoError(t, db.Exec("INSERT INTO tenants(id) VALUES (1)").Error)
+			require.NoError(t, db.Exec("INSERT INTO knowledge_bases(id, tenant_id) VALUES ('kb',1)").Error)
+			if fail {
+				// The second SQL chunk fails after the first 100 rows were inserted.
+				require.NoError(t, db.Exec(`CREATE TRIGGER fail_finalize BEFORE INSERT ON task_pending_ops
+      WHEN NEW.dedup_key = 'slug-100' BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END`).Error)
+			}
+			guard := NewTaskPendingOpsRepository(db).(interfaces.TaskPendingOpsKnowledgeBaseBatchGuard)
+			rows := make([]*types.TaskPendingOp, 250)
+			for i := range rows {
+				rows[i] = makePendingOp(
+					types.TypeWikiFinalize, types.TaskScopeKnowledgeBase, "kb", "slug", fmt.Sprintf("slug-%d", i), nil)
+			}
+			accepted, err := guard.EnqueueBatchIfKnowledgeBaseActive(context.Background(), rows)
+			var count int64
+			require.NoError(t, db.Model(&types.TaskPendingOp{}).Count(&count).Error)
+			if fail {
+				require.ErrorContains(t, err, "injected insert failure")
+				require.False(t, accepted)
+				require.Zero(t, count, "a later SQL failure must roll back every chunk")
+			} else {
+				require.NoError(t, err)
+				require.True(t, accepted)
+				require.EqualValues(t, len(rows), count)
+				var stored types.TaskPendingOp
+				require.NoError(t, db.First(&stored).Error)
+				require.WithinDuration(t, time.Now(), stored.EnqueuedAt, time.Minute)
+			}
+		})
+	}
+}
+
+func TestTaskPendingOps_EnqueueBatchRejectsInvalidLanes(t *testing.T) {
+	db := setupTaskQueueTestDB(t)
+	guard := NewTaskPendingOpsRepository(db).(interfaces.TaskPendingOpsKnowledgeBaseBatchGuard)
+	for _, modify := range []func(*types.TaskPendingOp){
+		func(op *types.TaskPendingOp) { op.TenantID++ },
+		func(op *types.TaskPendingOp) { op.ScopeID = "other" },
+		func(op *types.TaskPendingOp) { op.TaskType = types.TypeWikiIngest },
+		func(op *types.TaskPendingOp) { op.Scope = "other" },
+	} {
+		first := makePendingOp(types.TypeWikiFinalize, types.TaskScopeKnowledgeBase, "kb", "slug", "a", nil)
+		second := makePendingOp(types.TypeWikiFinalize, types.TaskScopeKnowledgeBase, "kb", "slug", "b", nil)
+		modify(second)
+		accepted, err := guard.EnqueueBatchIfKnowledgeBaseActive(
+			context.Background(), []*types.TaskPendingOp{first, second})
+		require.Error(t, err)
+		require.False(t, accepted)
+	}
+	accepted, err := guard.EnqueueBatchIfKnowledgeBaseActive(context.Background(), nil)
+	require.NoError(t, err)
+	require.False(t, accepted)
+	accepted, err = guard.EnqueueBatchIfKnowledgeBaseActive(context.Background(), []*types.TaskPendingOp{nil})
+	require.Error(t, err)
+	require.False(t, accepted)
 }

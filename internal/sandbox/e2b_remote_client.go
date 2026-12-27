@@ -5,9 +5,12 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -25,6 +28,9 @@ import (
 // E2BRemoteClient implements RemoteSandboxClient on top of the go-e2b client.
 type E2BRemoteClient struct {
 	client        *e2b.Client
+	httpClient    *http.Client
+	apiBaseURL    string
+	apiKey        string
 	inboundTokens *InboundTokenRegistry
 
 	// wsDialer reaches non-envd data-plane ports (the desktop's websockify
@@ -39,6 +45,11 @@ type E2BRemoteClient struct {
 
 	templateID string
 	timeout    time.Duration
+
+	// snapshotCreateImmutable is true for Aliyun Agent Sandbox. Creating a
+	// sandbox from a snapshot there rejects envVars and function-config
+	// overrides with HTTP 400, even when the values match the snapshot.
+	snapshotCreateImmutable bool
 }
 
 // NewE2BRemoteClient builds an E2B-backed RemoteSandboxClient from Config.
@@ -112,14 +123,18 @@ func newE2BRemoteClient(
 			timeout: timeout,
 		},
 	}
+	apiBaseURL := strings.TrimRight(strings.TrimSpace(cfg.E2BAPIURL), "/")
 	client, err := e2b.NewClient(e2b.ClientConfig{
 		APIKey:        cfg.E2BAPIKey,
-		APIBaseURL:    strings.TrimSpace(cfg.E2BAPIURL),
+		APIBaseURL:    apiBaseURL,
 		SandboxDomain: strings.TrimSpace(cfg.E2BSandboxDomain),
 		HTTPClient:    httpClient,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build e2b client: %w", err)
+	}
+	if apiBaseURL == "" {
+		apiBaseURL = e2b.DefaultAPIBaseURL
 	}
 
 	ttl := cfg.E2BSandboxTTL
@@ -127,13 +142,64 @@ func newE2BRemoteClient(
 		ttl = DefaultE2BSandboxTTL
 	}
 	return &E2BRemoteClient{
-		client:         client,
-		inboundTokens:  inboundTokens,
-		wsDialer:       wsDialer,
-		desktopEnabled: cfg.DesktopEnabled,
-		templateID:     strings.TrimSpace(cfg.E2BTemplate),
-		timeout:        ttl,
+		client:                  client,
+		httpClient:              httpClient,
+		apiBaseURL:              apiBaseURL,
+		apiKey:                  cfg.E2BAPIKey,
+		inboundTokens:           inboundTokens,
+		wsDialer:                wsDialer,
+		desktopEnabled:          cfg.DesktopEnabled,
+		templateID:              strings.TrimSpace(cfg.E2BTemplate),
+		timeout:                 ttl,
+		snapshotCreateImmutable: e2bSnapshotCreateImmutable(cfg.E2BAPIURL),
 	}, nil
+}
+
+// e2bSnapshotCreateImmutable reports Aliyun Agent Sandbox control planes.
+// Their create-from-snapshot API refuses envVars and function-config fields
+// that official E2B accepts.
+func e2bSnapshotCreateImmutable(apiURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(apiURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	return host == "aliyuncs.com" || strings.HasSuffix(host, ".aliyuncs.com")
+}
+
+// stripSnapshotCreateOverrides removes the fields Aliyun rejects when the
+// template is a snapshot. The snapshot already carries the env and function
+// config of the sandbox it was taken from. The returned text names what was
+// removed so the caller can log it; environment values are never included.
+func stripSnapshotCreateOverrides(config *e2b.SandboxConfig) string {
+	var dropped []string
+	if len(config.EnvVars) > 0 {
+		names := make([]string, 0, len(config.EnvVars))
+		for name := range config.EnvVars {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		dropped = append(dropped, "envVars ["+strings.Join(names, ", ")+"]")
+	}
+	config.EnvVars = nil
+	if len(config.VolumeMounts) > 0 {
+		dropped = append(dropped, fmt.Sprintf("volumeMounts (%d)", len(config.VolumeMounts)))
+	}
+	config.VolumeMounts = nil
+	if config.AutoPauseMemory != nil {
+		dropped = append(dropped, "autoPauseMemory")
+	}
+	config.AutoPauseMemory = nil
+	return strings.Join(dropped, ", ")
+}
+
+func snapshotOverrideRejected(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "does not allow envvars") ||
+		strings.Contains(msg, "creating from a snapshot does not allow")
 }
 
 // e2bRemoteHandle is the RemoteSandboxHandle E2B returns. It carries the
@@ -212,6 +278,15 @@ func (c *E2BRemoteClient) Health(ctx context.Context) error {
 
 func (c *E2BRemoteClient) ListTemplates(ctx context.Context) ([]RemoteTemplate, error) {
 	items, err := c.client.ListTemplates(ctx)
+	if err != nil && shouldFallbackToE2BTemplatesV2(err) {
+		v2Items, v2Err := c.listTemplatesV2(ctx)
+		if v2Err == nil {
+			items = v2Items
+			err = nil
+		} else {
+			err = v2Err
+		}
+	}
 	if err != nil {
 		return nil, normalizeE2BError("ListTemplates", err)
 	}
@@ -258,6 +333,194 @@ func (c *E2BRemoteClient) ListTemplates(ctx context.Context) ([]RemoteTemplate, 
 		})
 	}
 	return result, nil
+}
+
+const maxE2BTemplateV2Pages = 50
+
+// shouldFallbackToE2BTemplatesV2 reports when a legacy GET /templates failure
+// indicates the endpoint is absent on a v2-only E2B-compatible control plane
+// (such as Tencent Cloud AGS).
+func shouldFallbackToE2BTemplatesV2(err error) bool {
+	var apiErr *e2b.Error
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	default:
+		return false
+	}
+}
+
+type e2bV2TemplateItem struct {
+	TemplateID      string   `json:"templateID"`
+	TemplateIDSnake string   `json:"template_id"`
+	ID              string   `json:"id"`
+	BuildID         string   `json:"buildID"`
+	BuildIDSnake    string   `json:"build_id"`
+	CPUCount        int      `json:"cpuCount"`
+	MemoryMB        int      `json:"memoryMB"`
+	DiskSizeMB      int      `json:"diskSizeMB"`
+	Public          bool     `json:"public"`
+	Name            string   `json:"name"`
+	Names           []string `json:"names"`
+	Aliases         []string `json:"aliases"`
+	CreatedAt       string   `json:"createdAt"`
+	CreatedAtSnake  string   `json:"created_at"`
+	UpdatedAt       string   `json:"updatedAt"`
+	UpdatedAtSnake  string   `json:"updated_at"`
+	LastSpawnedAt   *string  `json:"lastSpawnedAt"`
+	SpawnCount      int      `json:"spawnCount"`
+	BuildCount      int      `json:"buildCount"`
+	EnvdVersion     string   `json:"envdVersion"`
+	BuildStatus     string   `json:"buildStatus"`
+	BuildStatusSnk  string   `json:"build_status"`
+	Status          string   `json:"status"`
+}
+
+func (item e2bV2TemplateItem) toTemplateDetail() e2b.TemplateDetail {
+	firstNonEmpty := func(vals ...string) string {
+		for _, v := range vals {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+		return ""
+	}
+	names := item.Names
+	if len(names) == 0 {
+		if single := strings.TrimSpace(item.Name); single != "" {
+			names = []string{single}
+		}
+	}
+	return e2b.TemplateDetail{
+		TemplateID:    firstNonEmpty(item.TemplateID, item.TemplateIDSnake, item.ID),
+		BuildID:       firstNonEmpty(item.BuildID, item.BuildIDSnake),
+		CPUCount:      item.CPUCount,
+		MemoryMB:      item.MemoryMB,
+		DiskSizeMB:    item.DiskSizeMB,
+		Public:        item.Public,
+		Names:         names,
+		Aliases:       item.Aliases,
+		CreatedAt:     firstNonEmpty(item.CreatedAt, item.CreatedAtSnake),
+		UpdatedAt:     firstNonEmpty(item.UpdatedAt, item.UpdatedAtSnake),
+		LastSpawnedAt: item.LastSpawnedAt,
+		SpawnCount:    item.SpawnCount,
+		BuildCount:    item.BuildCount,
+		EnvdVersion:   strings.TrimSpace(item.EnvdVersion),
+		BuildStatus:   firstNonEmpty(item.BuildStatus, item.BuildStatusSnk, item.Status),
+	}
+}
+
+type e2bTemplatesV2Page struct {
+	Templates      []e2bV2TemplateItem `json:"templates"`
+	Items          []e2bV2TemplateItem `json:"items"`
+	NextToken      string              `json:"nextToken"`
+	NextTokenSnake string              `json:"next_token"`
+}
+
+func decodeE2BTemplatesV2Page(body []byte, headerNextToken string) ([]e2b.TemplateDetail, string, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil, "", fmt.Errorf("e2b: decode v2 templates response: empty body")
+	}
+	var page e2bTemplatesV2Page
+	if trimmed[0] == '[' {
+		if err := json.Unmarshal(trimmed, &page.Templates); err != nil {
+			return nil, "", fmt.Errorf("e2b: decode v2 templates array: %w", err)
+		}
+	} else if err := json.Unmarshal(trimmed, &page); err != nil {
+		return nil, "", fmt.Errorf("e2b: decode v2 templates response: %w", err)
+	}
+	// A JSON [] yields a non-nil slice. Missing or null lists cannot
+	// establish that a catalog is empty and safe to provision into.
+	raw := page.Templates
+	if raw == nil {
+		raw = page.Items
+	}
+	if raw == nil {
+		return nil, "", errors.New("e2b: decode v2 templates response: missing templates/items field or null list")
+	}
+	out := make([]e2b.TemplateDetail, 0, len(raw))
+	for i, item := range raw {
+		detail := item.toTemplateDetail()
+		if detail.TemplateID == "" {
+			return nil, "", fmt.Errorf(
+				"e2b: decode v2 templates response: template at index %d missing template ID", i)
+		}
+		out = append(out, detail)
+	}
+	nextToken := strings.TrimSpace(page.NextToken)
+	if nextToken == "" {
+		nextToken = strings.TrimSpace(page.NextTokenSnake)
+	}
+	if nextToken == "" {
+		nextToken = strings.TrimSpace(headerNextToken)
+	}
+	return out, nextToken, nil
+}
+
+// listTemplatesV2 queries GET /v2/templates across nextToken pages for
+// E2B-compatible control planes that do not expose legacy GET /templates.
+func (c *E2BRemoteClient) listTemplatesV2(ctx context.Context) ([]e2b.TemplateDetail, error) {
+	httpClient := c.httpClient
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	baseURL := strings.TrimRight(c.apiBaseURL, "/")
+	if baseURL == "" {
+		baseURL = e2b.DefaultAPIBaseURL
+	}
+
+	var all []e2b.TemplateDetail
+	seenTokens := make(map[string]struct{})
+	nextToken := ""
+
+	for page := 0; page < maxE2BTemplateV2Pages; page++ {
+		endpoint := baseURL + "/v2/templates"
+		if nextToken != "" {
+			q := url.Values{}
+			q.Set("nextToken", nextToken)
+			endpoint += "?" + q.Encode()
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, fmt.Errorf("e2b: build v2 list templates request: %w", err)
+		}
+		req.Header.Set("X-API-Key", c.apiKey)
+
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("e2b: send v2 list templates request: %w", err)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("e2b: read v2 list templates response: %w", readErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, &e2b.Error{
+				StatusCode: resp.StatusCode,
+				Message:    strings.TrimSpace(string(body)),
+			}
+		}
+
+		items, token, err := decodeE2BTemplatesV2Page(body, resp.Header.Get("X-Next-Token"))
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, items...)
+		if token == "" {
+			return all, nil
+		}
+		if _, dup := seenTokens[token]; dup {
+			return nil, errors.New("e2b: v2 list templates pagination loop detected")
+		}
+		seenTokens[token] = struct{}{}
+		nextToken = token
+	}
+	return nil, fmt.Errorf("e2b: v2 list templates exceeded max pagination limit (%d pages)", maxE2BTemplateV2Pages)
 }
 
 // reconcileE2BTemplateStatus resolves the real build state of a template whose
@@ -346,7 +609,7 @@ func normalizeE2BTemplateBuildStatus(status string) string {
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "ready", "success", "succeeded", "complete", "completed":
 		return "ready"
-	case "building", "processing":
+	case "building", "processing", "in_progress":
 		return "building"
 	case "waiting", "queued", "pending", "uploaded":
 		return "waiting"
@@ -615,7 +878,28 @@ func (c *E2BRemoteClient) Create(
 		config.AutoPauseMemory = &autoPauseMemory
 		config.AutoResume = &e2b.AutoResumeConfig{Enabled: true}
 	}
+	// Aliyun stores env and function config inside the snapshot. Resending
+	// them is an override and the control plane answers 400 before the
+	// sandbox exists. Official E2B still accepts the fields, so they stay
+	// unless this client is pointed at Aliyun — or the provider says so.
+	if request.FromSnapshot && c.snapshotCreateImmutable {
+		if dropped := stripSnapshotCreateOverrides(&config); dropped != "" {
+			logger.Infof(ctx,
+				"e2b snapshot create omits fields Aliyun rejects: template %s: %s",
+				template, dropped,
+			)
+		}
+	}
 	sandbox, err := c.client.NewSandbox(ctx, config)
+	if err != nil && request.FromSnapshot && snapshotOverrideRejected(err) &&
+		(config.EnvVars != nil || len(config.VolumeMounts) > 0 || config.AutoPauseMemory != nil) {
+		dropped := stripSnapshotCreateOverrides(&config)
+		logger.Infof(ctx,
+			"e2b snapshot create rejected overrides; retrying without %s: template %s",
+			dropped, template,
+		)
+		sandbox, err = c.client.NewSandbox(ctx, config)
+	}
 	if err != nil {
 		return nil, normalizeE2BError("Create", err)
 	}
@@ -667,18 +951,28 @@ func (c *E2BRemoteClient) Connect(
 	return &e2bRemoteHandle{sandbox: sandbox}, nil
 }
 
-// Get returns a single sandbox summary by ID. E2B's control plane exposes no
-// read-only "fetch sandbox by ID" endpoint, so Get reattaches to the sandbox
-// via Connect and reads its full metadata through the per-sandbox info
-// endpoint (GET /sandboxes/{id}). This mirrors the Cube adapter's
-// Connect+GetInfo shape and yields a strongly-consistent, O(1) lookup with a
-// clean NotFound, instead of scanning the whole account-wide sandbox list
-// (which is O(N) and can return a stale NotFound for a just-created sandbox).
-//
-// Get's only caller is the lifecycle coordinator's connectBinding pre-check,
-// which Connects — and therefore wakes — the sandbox immediately afterwards.
-// Resuming a paused sandbox here is thus the intended behaviour, not a side
-// effect to avoid.
+// ConnectSession reuses the connected SDK handle for the lifecycle probe.
+func (c *E2BRemoteClient) ConnectSession(ctx context.Context, req RemoteConnectRequest) (RemoteSandboxHandle, error) {
+	handle, err := c.Connect(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	info, err := handle.(*e2bRemoteHandle).sandbox.InfoWithContext(ctx)
+	if err != nil {
+		return nil, normalizeE2BError("ConnectSession", err)
+	}
+	if info == nil {
+		return nil, NewRemoteError(SandboxTypeE2B, "ConnectSession", RemoteErrorKindNotFound, "sandbox not found", nil)
+	}
+	summary := e2bRemoteSummary(*info)
+	if err := validateSessionSummary(c.Provider(), req.SandboxID, &summary); err != nil {
+		return nil, err
+	}
+	return handle, nil
+}
+
+// Get returns a single sandbox summary through Connect and the info endpoint.
+// Session execution uses ConnectSession to retain that handle after probing.
 func (c *E2BRemoteClient) Get(
 	ctx context.Context,
 	sandboxID string,
@@ -1080,7 +1374,8 @@ func (c *E2BRemoteClient) MakeDir(
 		return e2bInvalidRequest("MakeDir", "path is required", nil)
 	}
 	return makeDirTree(dir, func(component string) error {
-		return normalizeE2BError("MakeDir", sandbox.Filesystem.MakeDir(ctx, component, e2b.WithFileUser(remoteFileUser(ctx))))
+		err := sandbox.Filesystem.MakeDir(ctx, component, e2b.WithFileUser(remoteFileUser(ctx)))
+		return normalizeE2BError("MakeDir", err)
 	})
 }
 
@@ -1512,6 +1807,24 @@ func (c *E2BRemoteClient) StartDesktopTTLRefresh(ctx context.Context, handle Rem
 	startTerminalTTLRefresh(ctx, nil, c.timeout, func(rctx context.Context) error {
 		return sbx.SetTimeoutWithContext(rctx, timeoutSeconds)
 	})
+}
+
+// KeepAlive moves the sandbox's timeout to ttl from now. E2B does not count
+// commands, file access or URL requests as activity on a running sandbox; only
+// SetTimeout resets it.
+func (c *E2BRemoteClient) KeepAlive(ctx context.Context, handle RemoteSandboxHandle, ttl time.Duration) error {
+	sbx, err := e2bHandleSandbox("KeepAlive", handle)
+	if err != nil {
+		return err
+	}
+	seconds, err := e2bTimeoutSeconds(RemoteTimeoutPolicy{Mode: RemoteTimeoutExplicit, Value: ttl}, 0)
+	if err != nil {
+		return err
+	}
+	if seconds <= 0 {
+		return nil
+	}
+	return sbx.SetTimeoutWithContext(ctx, seconds)
 }
 
 var (

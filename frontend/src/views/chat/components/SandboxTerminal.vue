@@ -125,12 +125,14 @@ const terminal = useSandboxTerminal(
     toRef(props, 'agentId'),
     toRef(props, 'agentSourceTenantId'),
 );
-const { status } = terminal;
+const { status, sandboxMayBeReclaimed, reattachable } = terminal;
 
 const statusText = computed(() => {
     switch (status.value as SandboxTerminalStatus) {
         case 'paused':
-            return t('chat.sandbox.paused');
+            return sandboxMayBeReclaimed.value
+                ? t('chat.sandbox.stopped')
+                : t('chat.sandbox.paused');
         case 'connecting':
             return t('chat.sandbox.connecting');
         case 'needs_provision':
@@ -142,11 +144,15 @@ const statusText = computed(() => {
         case 'exited':
             return t('chat.sandbox.sessionEnded');
         case 'idle':
-            return t('chat.sandbox.idleDisconnected');
+            return reattachable.value
+                ? t('chat.sandbox.idleDisconnected')
+                : t('chat.sandbox.idleDisconnectedNewShell');
         case 'unauthorized':
             return t('chat.sandbox.authRevoked');
         default:
-            return t('chat.sandbox.disconnected');
+            return reattachable.value
+                ? t('chat.sandbox.disconnected')
+                : t('chat.sandbox.disconnectedNewShell');
     }
 });
 
@@ -368,7 +374,7 @@ defineExpose({
     display: flex;
     flex-direction: column;
     background: var(--td-bg-color-container);
-    border-radius: 8px;
+    border-radius: var(--app-radius-md);
     overflow: hidden;
     cursor: text;
 }
@@ -418,22 +424,13 @@ defineExpose({
 
 .sandbox-terminal__overlay-text {
     margin: 0;
-    font-size: 13px;
+    font-size: var(--app-text-md);
     line-height: 1.6;
     white-space: pre-line;
 }
 
 .sandbox-terminal__spinner {
-    animation: sandbox-terminal-spin 0.9s linear infinite;
+    animation: wk-spin 0.9s linear infinite;
 }
 
-@keyframes sandbox-terminal-spin {
-    from {
-        transform: rotate(0deg);
-    }
-
-    to {
-        transform: rotate(360deg);
-    }
-}
 </style>

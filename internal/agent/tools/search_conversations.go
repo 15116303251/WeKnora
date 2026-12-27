@@ -31,7 +31,7 @@ not in the current conversation:
 - The user assumes shared context that this session does not contain
 
 Do not use when:
-- The answer is in documents (use knowledge_search — that is the knowledge base)
+- The answer is in documents (use search_knowledge — that is the knowledge base)
 - The information is in the current conversation already
 - The user is asking a general question with no reference to the past
 
@@ -134,11 +134,11 @@ func (t *SearchConversationsTool) Execute(
 	}
 
 	result, err := t.messageService.SearchMessages(ctx, &types.MessageSearchParams{
-		Query: query,
-		Mode:  types.MessageSearchModeHybrid,
-		// Over-fetch so dropping the current session cannot empty the result.
-		Limit:   limit + 2,
-		OwnerID: t.ownerID,
+		Query:            query,
+		Mode:             types.MessageSearchModeHybrid,
+		Limit:            limit + 2, // Preserve the candidate window used for hybrid ranking.
+		OwnerID:          t.ownerID,
+		ExcludeSessionID: t.currentSessionID,
 	})
 	if err != nil {
 		return &types.ToolResult{

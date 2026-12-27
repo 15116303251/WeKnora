@@ -108,6 +108,21 @@ func scopesOutsideKBs(scopes []WikiScope, excluded []WikiScope) []WikiScope {
 	return remaining
 }
 
+// wikiMutationKBs narrows a mutation to an explicitly selected writable KB.
+// Omitting the selector preserves automatic routing across the allowed scope.
+func wikiMutationKBs(kbIDs []string, requestedKBID string) ([]string, error) {
+	requestedKBID = strings.TrimSpace(requestedKBID)
+	if requestedKBID == "" {
+		return kbIDs, nil
+	}
+	for _, kbID := range kbIDs {
+		if kbID == requestedKBID {
+			return []string{kbID}, nil
+		}
+	}
+	return nil, fmt.Errorf("knowledge base %s is not within the current writable wiki scope", requestedKBID)
+}
+
 // resolveUniqueWikiPage is the shared mutation/issue routing boundary. It
 // checks every allowed KB (cached provenance only affects order) and refuses
 // ambiguous slugs instead of silently mutating the first KB.
@@ -164,7 +179,10 @@ func resolveUniqueWikiPage(
 		for _, item := range hits {
 			owners = append(owners, item.kbID)
 		}
-		return nil, "", fmt.Errorf("%w: slug %s belongs to %s", errWikiPageAmbiguous, slug, strings.Join(owners, ", "))
+		return nil, "", fmt.Errorf(
+			"%w: slug %s belongs to %s; specify knowledge_base_id to select the target",
+			errWikiPageAmbiguous, slug, strings.Join(owners, ", "),
+		)
 	}
 }
 
@@ -205,46 +223,6 @@ func resolveWikiCreateKB(
 		return scopes[0].KnowledgeBaseID, nil
 	}
 	return "", fmt.Errorf("cannot choose a knowledge base for new wiki page %s from %d allowed scopes", slug, len(scopes))
-}
-
-func wikiKnowledgeBasesForSourceRefs(
-	ctx context.Context,
-	refs []string,
-	knowledgeService interfaces.KnowledgeService,
-	allowedKBIDs []string,
-) ([]string, error) {
-	if len(refs) == 0 {
-		return nil, nil
-	}
-	if knowledgeService == nil {
-		return nil, fmt.Errorf("knowledge service is unavailable")
-	}
-	allowed := make(map[string]struct{}, len(allowedKBIDs))
-	for _, kbID := range dedupNonEmptyStrings(allowedKBIDs) {
-		allowed[kbID] = struct{}{}
-	}
-	var kbIDs []string
-	for _, ref := range refs {
-		knowledgeID := strings.TrimSpace(strings.SplitN(ref, "|", 2)[0])
-		if knowledgeID == "" {
-			continue
-		}
-		knowledge, err := knowledgeService.GetKnowledgeByIDOnly(ctx, knowledgeID)
-		if err != nil || knowledge == nil {
-			if err == nil {
-				err = fmt.Errorf("empty result")
-			}
-			return nil, fmt.Errorf("failed to resolve source document %s: %w", knowledgeID, err)
-		}
-		if _, ok := allowed[knowledge.KnowledgeBaseID]; !ok {
-			return nil, fmt.Errorf(
-				"source document %s belongs to non-Wiki or unauthorized knowledge base %s",
-				knowledgeID, knowledge.KnowledgeBaseID,
-			)
-		}
-		kbIDs = append(kbIDs, knowledge.KnowledgeBaseID)
-	}
-	return dedupNonEmptyStrings(kbIDs), nil
 }
 
 func firstWikiRoute(routes []*WikiRouteResolver) *WikiRouteResolver {

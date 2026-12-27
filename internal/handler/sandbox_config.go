@@ -3,7 +3,10 @@ package handler
 import (
 	"context"
 	stderrors "errors"
+	"fmt"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -22,6 +25,8 @@ type sandboxConfigService interface {
 	Update(context.Context, uint64, string, service.UpdateSandboxConfigInput) (*types.TenantSandboxConfigEntity, error)
 	Delete(context.Context, uint64, string, bool) error
 	Inventory(context.Context, uint64, string) (service.SandboxInventory, error)
+	ListUserMachines(context.Context, uint64, string) ([]service.UserMachineView, error)
+	ReleaseUserMachine(context.Context, uint64, string, string) error
 	WorkspaceScriptsDisabled(context.Context, uint64) (bool, error)
 	SetWorkspaceScriptsDisabled(context.Context, uint64, bool) error
 	QueryTemplates(context.Context, uint64, service.SandboxTemplateQueryInput) (*service.SandboxTemplateCatalog, error)
@@ -42,6 +47,9 @@ type sandboxTemplateQueryRequest struct {
 // / replace_desktop rebuild it so a new spec (DNS, image) can take effect.
 // Replace requires config_id.
 func (h *SandboxConfigHandler) QueryTemplates(c *gin.Context) {
+	if h.liteHidden(c, false) {
+		return
+	}
 	var req sandboxTemplateQueryRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.Error(apperrors.NewBadRequestError(err.Error()))
@@ -68,12 +76,34 @@ func (h *SandboxConfigHandler) QueryTemplates(c *gin.Context) {
 
 type SandboxConfigHandler struct {
 	service sandboxConfigService
+	desktop bool
 }
 
 func NewSandboxConfigHandler(
 	service *service.TenantSandboxConfigService,
+	host service.HostSandboxManager,
 ) *SandboxConfigHandler {
-	return &SandboxConfigHandler{service: service}
+	return &SandboxConfigHandler{service: service, desktop: host.Desktop}
+}
+
+// liteHidden answers every sandbox-config route on Lite: the desktop build has
+// no remote sandboxes. Listing succeeds empty so shared pages still load, and
+// still reports the workspace script policy, which Lite's host sandbox obeys.
+func (h *SandboxConfigHandler) liteHidden(c *gin.Context, list bool) bool {
+	if !h.desktop {
+		return false
+	}
+	if list {
+		disabled, err := h.service.WorkspaceScriptsDisabled(c.Request.Context(), sandboxConfigTenantID(c))
+		if err != nil {
+			_ = c.Error(err)
+			return true
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": []any{}, "workspace_scripts_disabled": disabled})
+		return true
+	}
+	_ = c.Error(apperrors.NewNotFoundError("sandbox configs are not available in Lite"))
+	return true
 }
 
 type sandboxConfigRequest struct {
@@ -157,6 +187,18 @@ func respondSkillSnapshotBlocksTemplate(c *gin.Context) {
 	})
 }
 
+func respondSkillSnapshotBlocksNetwork(c *gin.Context) {
+	c.JSON(http.StatusConflict, gin.H{
+		"success": false,
+		"error": gin.H{
+			"code": "skill_snapshot_blocks_network",
+			"message": "该 Cube 配置已安装 Skill，快照可能保留原有出站拒绝规则；" +
+				"由于系统未记录快照当时的规则列表，当前配置上的所有出站拒绝条目（含 0.0.0.0/0）均已冻结、无法直接移除。" +
+				"请新建沙箱配置并从基础模板重新安装 Skill。",
+		},
+	})
+}
+
 func respondSandboxConfigCordoned(c *gin.Context) {
 	c.JSON(http.StatusLocked, gin.H{
 		"success": false,
@@ -190,7 +232,12 @@ func respondSandboxConfigRefusal(c *gin.Context, err error) bool {
 		respondSkillSnapshotBlocksTemplate(c)
 		return true
 	}
-	if stderrors.Is(err, repository.ErrSandboxConfigCordoned) {
+	if stderrors.Is(err, service.ErrSkillSnapshotBlocksNetworkChange) {
+		respondSkillSnapshotBlocksNetwork(c)
+		return true
+	}
+	if stderrors.Is(err, repository.ErrSandboxConfigCordoned) ||
+		stderrors.Is(err, service.ErrSandboxConfigCreatesInFlight) {
 		respondSandboxConfigCordoned(c)
 		return true
 	}
@@ -198,8 +245,8 @@ func respondSandboxConfigRefusal(c *gin.Context, err error) bool {
 }
 
 // respondSandboxConfigServiceError promotes the service's input-validation
-// sentinels to 400. They are matched as sentinels rather than by message so a
-// reworded error cannot silently start returning 500 for bad input.
+// sentinels to 400 and surfaces normalized upstream provider errors with
+// provider status/message instead of falling back to an opaque 500.
 func respondSandboxConfigServiceError(c *gin.Context, err error) {
 	switch {
 	case stderrors.Is(err, service.ErrSandboxConfigNameRequired),
@@ -210,8 +257,101 @@ func respondSandboxConfigServiceError(c *gin.Context, err error) {
 		stderrors.Is(err, sandbox.ErrDockerBackendDisabled):
 		c.Error(apperrors.NewBadRequestError(err.Error()))
 	default:
+		var remoteErr *sandbox.RemoteError
+		if stderrors.As(err, &remoteErr) {
+			_ = c.Error(sandboxRemoteAppError(remoteErr))
+			return
+		}
 		c.Error(err)
 	}
+}
+
+func sandboxRemoteAppError(remoteErr *sandbox.RemoteError) *apperrors.AppError {
+	msg := formatSandboxRemoteErrorMessage(remoteErr)
+	details := gin.H{
+		"provider": string(remoteErr.Provider),
+		"kind":     string(remoteErr.Kind),
+	}
+	if remoteErr.Op != "" {
+		details["op"] = remoteErr.Op
+	}
+	if remoteErr.StatusCode != 0 {
+		details["status_code"] = remoteErr.StatusCode
+	}
+
+	var appErr *apperrors.AppError
+	switch remoteErr.Kind {
+	case sandbox.RemoteErrorKindInvalidRequest, sandbox.RemoteErrorKindUnsupported:
+		appErr = apperrors.NewBadRequestError(msg)
+	case sandbox.RemoteErrorKindConflict:
+		appErr = apperrors.NewConflictError(msg)
+	case sandbox.RemoteErrorKindCapacity:
+		appErr = apperrors.NewTooManyRequestsError(msg)
+	case sandbox.RemoteErrorKindTimeout:
+		appErr = &apperrors.AppError{
+			Code:     apperrors.ErrTimeout,
+			Message:  msg,
+			HTTPCode: http.StatusGatewayTimeout,
+		}
+	default:
+		// Upstream auth, 404 protocol mismatch, 5xx, and transport failures
+		// originate in the external sandbox provider; return 502 instead of
+		// 401 (which looks like an expired WeKnora session) or an opaque 500.
+		appErr = &apperrors.AppError{
+			Code:     apperrors.ErrServiceUnavailable,
+			Message:  msg,
+			HTTPCode: http.StatusBadGateway,
+		}
+	}
+	return appErr.WithDetails(details)
+}
+
+var (
+	sandboxRemoteBearerRE = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
+	// Provider diagnostics can include quoted JSON fields, HTTP headers or
+	// query parameters. Consume the whole authorization value, including its scheme.
+	sandboxRemoteKVSecretRE = regexp.MustCompile(
+		`(?i)\b(api[_-]?key|x-api-key|(?:access|auth|next|refresh)[_-]?token|token|secret|password|authorization)` +
+			`["']?\s*([:=])\s*(?:"(?:\\.|[^"\\])*"|'[^']*'|(?:(?:Basic|Bearer)\s+)?\S+)`,
+	)
+	sandboxRemoteURLCredRE = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+:[^/\s@]+)@`)
+)
+
+func redactSandboxRemoteErrorText(s string) string {
+	s = sandboxRemoteKVSecretRE.ReplaceAllString(s, "$1$2[REDACTED]")
+	s = sandboxRemoteBearerRE.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = sandboxRemoteURLCredRE.ReplaceAllString(s, "${1}[REDACTED]@")
+	return s
+}
+
+func formatSandboxRemoteErrorMessage(remoteErr *sandbox.RemoteError) string {
+	prov := strings.TrimSpace(string(remoteErr.Provider))
+	if prov == "" {
+		prov = "sandbox"
+	}
+	op := strings.TrimSpace(remoteErr.Op)
+	prefix := prov
+	if op != "" {
+		prefix += " " + op
+	}
+	if remoteErr.StatusCode != 0 {
+		prefix = fmt.Sprintf("%s failed (HTTP %d)", prefix, remoteErr.StatusCode)
+	} else if remoteErr.Kind != "" {
+		prefix = fmt.Sprintf("%s failed (%s)", prefix, remoteErr.Kind)
+	} else {
+		prefix += " failed"
+	}
+
+	detail := strings.Join(strings.Fields(remoteErr.Message), " ")
+	detail = redactSandboxRemoteErrorText(detail)
+	const maxDetailLen = 256
+	if runes := []rune(detail); len(runes) > maxDetailLen {
+		detail = string(runes[:maxDetailLen]) + "..."
+	}
+	if detail == "" {
+		return prefix
+	}
+	return prefix + ": " + detail
 }
 
 // List godoc
@@ -225,6 +365,9 @@ func respondSandboxConfigServiceError(c *gin.Context, err error) {
 // @Security     ApiKeyAuth
 // @Router       /sandbox-configs [get]
 func (h *SandboxConfigHandler) List(c *gin.Context) {
+	if h.liteHidden(c, true) {
+		return
+	}
 	ctx := c.Request.Context()
 	tenantID := sandboxConfigTenantID(c)
 	configs, err := h.service.List(ctx, tenantID)
@@ -253,6 +396,7 @@ type workspacePolicyRequest struct {
 }
 
 // SetWorkspacePolicy toggles script execution for the whole workspace.
+// It stays open on Lite: the host sandbox honours the same switch.
 func (h *SandboxConfigHandler) SetWorkspacePolicy(c *gin.Context) {
 	var req workspacePolicyRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -274,13 +418,16 @@ func (h *SandboxConfigHandler) SetWorkspacePolicy(c *gin.Context) {
 // @Accept       json
 // @Produce      json
 // @Param        request  body      sandboxConfigRequest    true  "Sandbox backend config"
-// @Success      201      {object}  map[string]interface{}  "Created sandbox config"
+// @Success      201      {object}  handler.DataResponse{data=handler.sandboxConfigResponse}  "Created sandbox config"
 // @Failure      400      {object}  apperrors.AppError      "Invalid request or validation failure"
 // @Failure      401      {object}  map[string]interface{}  "Unauthorized"
 // @Security     Bearer
 // @Security     ApiKeyAuth
 // @Router       /sandbox-configs [post]
 func (h *SandboxConfigHandler) Create(c *gin.Context) {
+	if h.liteHidden(c, false) {
+		return
+	}
 	var req sandboxConfigRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.Error(apperrors.NewBadRequestError(err.Error()))
@@ -305,13 +452,16 @@ func (h *SandboxConfigHandler) Create(c *gin.Context) {
 // @Tags         SandboxConfig
 // @Produce      json
 // @Param        id   path      string  true  "Sandbox config ID"
-// @Success      200  {object}  map[string]interface{}   "Sandbox config"
+// @Success      200  {object}  handler.DataResponse{data=handler.sandboxConfigResponse}   "Sandbox config"
 // @Failure      401  {object}  map[string]interface{}   "Unauthorized"
 // @Failure      404  {object}  apperrors.AppError       "Sandbox config not found"
 // @Security     Bearer
 // @Security     ApiKeyAuth
 // @Router       /sandbox-configs/{id} [get]
 func (h *SandboxConfigHandler) Get(c *gin.Context) {
+	if h.liteHidden(c, false) {
+		return
+	}
 	cfg, err := h.service.Get(c.Request.Context(), sandboxConfigTenantID(c), c.Param("id"))
 	if err != nil {
 		c.Error(err)
@@ -332,7 +482,7 @@ func (h *SandboxConfigHandler) Get(c *gin.Context) {
 // @Produce      json
 // @Param        id       path      string                true  "Sandbox config ID"
 // @Param        request  body      sandboxConfigRequest  true  "Updated sandbox config"
-// @Success      200      {object}  map[string]interface{}  "Updated sandbox config"
+// @Success      200      {object}  handler.DataResponse{data=handler.sandboxConfigResponse}  "Updated sandbox config"
 // @Failure      400      {object}  apperrors.AppError      "Invalid request or validation failure"
 // @Failure      401      {object}  map[string]interface{}  "Unauthorized"
 // @Failure      404      {object}  apperrors.AppError      "Sandbox config not found"
@@ -342,6 +492,9 @@ func (h *SandboxConfigHandler) Get(c *gin.Context) {
 // @Security     ApiKeyAuth
 // @Router       /sandbox-configs/{id} [put]
 func (h *SandboxConfigHandler) Update(c *gin.Context) {
+	if h.liteHidden(c, false) {
+		return
+	}
 	var req sandboxConfigRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.Error(apperrors.NewBadRequestError(err.Error()))
@@ -374,13 +527,16 @@ func (h *SandboxConfigHandler) Update(c *gin.Context) {
 // @Produce      json
 // @Param        id     path   string  true   "Sandbox config ID"
 // @Param        force  query  bool    false  "Force delete when inventory is unverifiable"
-// @Success      200    {object}  map[string]interface{}  "Deletion success"
+// @Success      200    {object}  handler.SuccessResponse  "Deletion success"
 // @Failure      401    {object}  map[string]interface{}  "Unauthorized"
 // @Failure      409    {object}  map[string]interface{}  "Live sandboxes or unverifiable inventory"
 // @Security     Bearer
 // @Security     ApiKeyAuth
 // @Router       /sandbox-configs/{id} [delete]
 func (h *SandboxConfigHandler) Delete(c *gin.Context) {
+	if h.liteHidden(c, false) {
+		return
+	}
 	force := c.Query("force") == "true"
 	if err := h.service.Delete(c.Request.Context(), sandboxConfigTenantID(c), c.Param("id"), force); err != nil {
 		if respondSandboxConfigRefusal(c, err) {
@@ -398,16 +554,71 @@ func (h *SandboxConfigHandler) Delete(c *gin.Context) {
 // @Tags         SandboxConfig
 // @Produce      json
 // @Param        id   path      string  true  "Sandbox config ID"
-// @Success      200  {object}  map[string]interface{}  "Sandbox inventory"
+// @Success      200  {object}  handler.DataResponse{data=service.SandboxInventory}  "Sandbox inventory"
 // @Failure      401  {object}  map[string]interface{}  "Unauthorized"
 // @Security     Bearer
 // @Security     ApiKeyAuth
 // @Router       /sandbox-configs/{id}/sandboxes [get]
 func (h *SandboxConfigHandler) Inventory(c *gin.Context) {
+	if h.liteHidden(c, false) {
+		return
+	}
 	inv, err := h.service.Inventory(c.Request.Context(), sandboxConfigTenantID(c), c.Param("id"))
 	if err != nil {
 		c.Error(err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": inv})
+}
+
+// ListUserSandboxes godoc
+// @Summary      List shared user sandboxes
+// @Description  List the config's shared user machines with live session counts and the empty-retention clock.
+// @Tags         SandboxConfig
+// @Produce      json
+// @Param        id   path      string  true  "Sandbox config ID"
+// @Success      200  {object}  map[string]interface{}  "Shared user sandboxes"
+// @Failure      401  {object}  map[string]interface{}  "Unauthorized"
+// @Security     Bearer
+// @Security     ApiKeyAuth
+// @Router       /sandbox-configs/{id}/user-sandboxes [get]
+func (h *SandboxConfigHandler) ListUserSandboxes(c *gin.Context) {
+	if h.liteHidden(c, false) {
+		return
+	}
+	rows, err := h.service.ListUserMachines(c.Request.Context(), sandboxConfigTenantID(c), c.Param("id"))
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": rows})
+}
+
+// ReleaseUserSandbox godoc
+// @Summary      Release a shared user sandbox
+// @Description  Delete one shared user machine now; each session gets a fresh machine on next use. Refused while busy.
+// @Tags         SandboxConfig
+// @Produce      json
+// @Param        id      path      string  true  "Sandbox config ID"
+// @Param        digest  path      string  true  "User machine digest"
+// @Success      200     {object}  map[string]interface{}  "Released"
+// @Failure      401     {object}  map[string]interface{}  "Unauthorized"
+// @Failure      409     {object}  map[string]interface{}  "User sandbox is busy"
+// @Security     Bearer
+// @Security     ApiKeyAuth
+// @Router       /sandbox-configs/{id}/user-sandboxes/{digest}/release [post]
+func (h *SandboxConfigHandler) ReleaseUserSandbox(c *gin.Context) {
+	if h.liteHidden(c, false) {
+		return
+	}
+	err := h.service.ReleaseUserMachine(c.Request.Context(), sandboxConfigTenantID(c), c.Param("id"), c.Param("digest"))
+	if stderrors.Is(err, service.ErrUserSandboxBusy) {
+		c.JSON(http.StatusConflict, gin.H{"success": false, "error": "USER_SANDBOX_BUSY"})
+		return
+	}
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true})
 }

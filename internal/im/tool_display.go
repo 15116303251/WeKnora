@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // IMToolStep tracks one tool invocation for IM display (mirrors Web agent stream events).
@@ -32,6 +34,8 @@ var imToolNameLabels = map[string]string{
 	"search_knowledge":        "知识库检索",
 	"knowledge_search":        "知识库检索",
 	"grep_chunks":             "搜索关键词",
+	"read_document":           "阅读文档",
+	"list_documents":          "浏览文档列表",
 	"web_search":              "网络搜索",
 	"web_fetch":               "网页抓取",
 	"get_document_info":       "获取文档信息",
@@ -42,6 +46,7 @@ var imToolNameLabels = map[string]string{
 	"wiki_read_page":          "Wiki 阅读",
 	"wiki_read_source_doc":    "精读源文档",
 	"todo_write":              "计划管理",
+	"ask_user":                "向用户提问",
 	"knowledge_graph_extract": "知识图谱抽取",
 	"thinking":                "思考",
 	"image_analysis":          "查看图片内容",
@@ -54,7 +59,8 @@ var imToolNameLabels = map[string]string{
 	"write_sandbox_file":      "写入沙箱文件",
 	"edit_sandbox_file":       "编辑沙箱文件",
 	"shell_exec":              "执行沙箱命令",
-	"data_analysis":           "数据分析",
+	"data_analysis":           "数据分析", // Historical tool calls.
+	"query_table":             "数据分析",
 	"data_schema":             "数据结构",
 	"database_query":          "数据库查询",
 }
@@ -69,7 +75,8 @@ func formatMCPToolName(rawName string) string {
 		if p == "" {
 			continue
 		}
-		parts[i] = strings.ToUpper(p[:1]) + p[1:]
+		first, size := utf8.DecodeRuneInString(p)
+		parts[i] = string(unicode.ToUpper(first)) + p[size:]
 	}
 	return strings.Join(parts, " ")
 }
@@ -452,11 +459,16 @@ func imToolStatusDescription(step IMToolStep) string {
 			return "获取文档信息"
 		}
 		return "获取文档信息失败"
-	case "get_document_content", "wiki_read_source_doc":
+	case "get_document_content", "wiki_read_source_doc", "read_document":
 		if success {
-			return "获取文档内容"
+			return "阅读文档"
 		}
-		return "获取文档内容失败"
+		return "阅读文档失败"
+	case "list_documents":
+		if success {
+			return "浏览文档列表"
+		}
+		return "浏览文档列表失败"
 	case "thinking":
 		if success {
 			return "完成思考"
@@ -502,7 +514,7 @@ func imToolHeaderSummary(step IMToolStep) string {
 				return fmt.Sprintf("获取文档：%s", strings.TrimSpace(title))
 			}
 		}
-	case "list_knowledge_chunks":
+	case "list_knowledge_chunks", "read_document":
 		if data != nil {
 			if question, ok := data["faq_question"].(string); ok && strings.TrimSpace(question) != "" {
 				return fmt.Sprintf("查看 FAQ：%s", strings.TrimSpace(question))
@@ -532,8 +544,10 @@ func imToolResultSummary(step IMToolStep) string {
 		return imWebSearchSummary(step.Data)
 	case "grep_chunks":
 		return imGrepSearchSummary(step.Data)
-	case "list_knowledge_chunks":
+	case "list_knowledge_chunks", "read_document":
 		return imKnowledgeChunksSummary(step.Data)
+	case "list_documents":
+		return imDocumentListSummary(step.Data)
 	default:
 		return briefToolSummary(step.Output)
 	}
@@ -603,6 +617,55 @@ func imIntField(data map[string]interface{}, key string) int {
 	}
 }
 
+// imSearchFileCount is the number of distinct documents in a search payload.
+// kb_counts is keyed by knowledge base id, so its length is not a file count.
+// search_knowledge stores results as []map[string]interface{} and the IM event
+// keeps that value; a JSON replay is []interface{}. A blank knowledge_id falls
+// back to the title. Web pages (chunk_type web_search) are not files.
+func imSearchFileCount(data map[string]interface{}) int {
+	if data == nil {
+		return 0
+	}
+	seen := make(map[string]struct{})
+	switch results := data["results"].(type) {
+	case []map[string]interface{}:
+		for _, row := range results {
+			imSearchRememberFile(seen, row)
+		}
+	case []interface{}:
+		for _, item := range results {
+			row, ok := item.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			imSearchRememberFile(seen, row)
+		}
+	}
+	return len(seen)
+}
+
+func imSearchRememberFile(seen map[string]struct{}, row map[string]interface{}) {
+	if row == nil {
+		return
+	}
+	if chunkType, _ := row["chunk_type"].(string); chunkType == "web_search" {
+		return
+	}
+	key := strings.TrimSpace(imMapString(row, "knowledge_id"))
+	if key == "" {
+		key = strings.TrimSpace(imMapString(row, "knowledge_title"))
+	}
+	if key == "" {
+		return
+	}
+	seen[key] = struct{}{}
+}
+
+func imMapString(row map[string]interface{}, key string) string {
+	s, _ := row[key].(string)
+	return s
+}
+
 func imKnowledgeSearchSummary(data map[string]interface{}) string {
 	if data == nil {
 		return ""
@@ -617,8 +680,8 @@ func imKnowledgeSearchSummary(data map[string]interface{}) string {
 	if source == imRetrievalSourceWeb || (webCount > 0 && docCount == 0) {
 		return fmt.Sprintf("找到 %d 条网页", count)
 	}
-	if kbCounts, ok := data["kb_counts"].(map[string]interface{}); ok && len(kbCounts) > 0 {
-		return fmt.Sprintf("找到 %d 个结果，来自 %d 个文件", count, len(kbCounts))
+	if files := imSearchFileCount(data); files > 0 {
+		return fmt.Sprintf("找到 %d 个结果，来自 %d 个文件", count, files)
 	}
 	if source == imRetrievalSourceMixed && docCount > 0 && webCount > 0 {
 		return fmt.Sprintf("找到 %d 个结果（%d 篇文档，%d 条网页）", count, docCount, webCount)
@@ -668,6 +731,21 @@ func imGrepDocumentCount(data map[string]interface{}) int {
 		return len(results)
 	}
 	return 0
+}
+
+func imDocumentListSummary(data map[string]interface{}) string {
+	if data == nil {
+		return ""
+	}
+	total := imNumericValue(data["total_docs"])
+	listed := 0
+	if docs, ok := data["documents"].([]interface{}); ok {
+		listed = len(docs)
+	}
+	if total == 0 && listed == 0 {
+		return "知识库中没有文档"
+	}
+	return fmt.Sprintf("列出 %d / %d 个文档", listed, total)
 }
 
 func imKnowledgeChunksSummary(data map[string]interface{}) string {

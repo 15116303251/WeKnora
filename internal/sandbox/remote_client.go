@@ -49,6 +49,14 @@ type RemoteConnectRequest struct {
 	TrafficAccessToken string
 }
 
+// RemoteSessionConnector connects and checks lifecycle state using the same
+// provider handle. It avoids Get (which itself connects on Cube/E2B) followed
+// by another Connect. Terminal/missing sandboxes must return classified errors;
+// transient failures must never authorize replacement of a session's sandbox.
+type RemoteSessionConnector interface {
+	ConnectSession(context.Context, RemoteConnectRequest) (RemoteSandboxHandle, error)
+}
+
 // RemoteTimeoutMode describes how the remote provider should treat the
 // requested idle timeout.
 type RemoteTimeoutMode string
@@ -105,6 +113,11 @@ type RemoteVolumeMount struct {
 type RemoteCreateRequest struct {
 	// TemplateID references the pre-baked sandbox template. Required.
 	TemplateID string
+
+	// FromSnapshot is set when TemplateID is a skill or fork snapshot rather
+	// than a base template. Aliyun Agent Sandbox rejects create-from-snapshot
+	// requests that resend env vars or function-config overrides.
+	FromSnapshot bool
 
 	// Timeout controls the idle-timeout policy.
 	Timeout RemoteTimeoutPolicy

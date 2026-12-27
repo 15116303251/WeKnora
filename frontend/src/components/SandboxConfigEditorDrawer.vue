@@ -73,6 +73,8 @@
       </t-alert>
       <t-alert v-else-if="conflict.code === 'skill_snapshot_blocks_template'" theme="warning"
         :message="$t('settings.sandbox.templateLockedBySkills')" />
+      <t-alert v-else-if="conflict.code === 'skill_snapshot_blocks_network'" theme="warning"
+        :message="$t('settings.sandbox.networkLockedBySkills')" />
       <t-alert v-else theme="warning" :message="$t('settings.sandbox.unverifiableBlocked')">
         <template #description>
           <p>{{ $t('settings.sandbox.unverifiableSaveHint') }}</p>
@@ -720,13 +722,33 @@
         <div v-else class="env-empty">{{ $t('settings.sandbox.noEnvVars') }}</div>
       </section>
 
-      <section v-if="currentStepKey === 'runtime'" class="setting-drawer__section">
+      <section v-if="currentStepKey === 'runtime' && allocationMode === 'session'" class="setting-drawer__section">
         <h4 class="setting-drawer__section-title">{{ $t('settings.sandbox.skillRollout') }}</h4>
         <p class="section-help section-help--under-title">{{ $t('settings.sandbox.skillRolloutHint') }}</p>
         <t-radio-group v-model="skillRollout" class="skill-rollout-group">
           <t-radio value="next_turn">{{ $t('settings.sandbox.skillRolloutNextTurn') }}</t-radio>
           <t-radio value="new_session">{{ $t('settings.sandbox.skillRolloutNewSession') }}</t-radio>
         </t-radio-group>
+      </section>
+
+      <section v-if="currentStepKey === 'runtime'" class="setting-drawer__section">
+        <h4 class="setting-drawer__section-title">{{ $t('settings.sandbox.allocationMode') }}</h4>
+        <p class="section-help section-help--under-title">{{ $t('settings.sandbox.allocationModeHint') }}</p>
+        <t-radio-group v-model="allocationMode" class="allocation-mode-group">
+          <t-radio value="session">{{ $t('settings.sandbox.allocationModeSession') }}</t-radio>
+          <t-radio value="user" :disabled="!userAllocationSupported && allocationMode !== 'user'">
+            {{ $t('settings.sandbox.allocationModeUser') }}
+          </t-radio>
+        </t-radio-group>
+        <p v-if="!userAllocationSupported" class="section-help">{{ $t('settings.sandbox.allocationModeUnavailable') }}</p>
+        <template v-if="allocationMode === 'user'">
+          <div ref="userAllocationPanelRef">
+          <t-form-item :label="$t('settings.sandbox.userSandboxRetentionDays')">
+            <t-input-number v-model="userSandboxRetentionDays" :min="1" :max="90" :step="1" />
+          </t-form-item>
+          <p class="section-help">{{ $t('settings.sandbox.userSandboxRetentionHint') }}</p>
+          </div>
+        </template>
       </section>
     </t-form>
 
@@ -765,6 +787,7 @@ import { useI18n } from 'vue-i18n'
 import SettingDrawer from '@/components/settings/SettingDrawer.vue'
 import SandboxBackendBadge from '@/components/settings/SandboxBackendBadge.vue'
 import { useDeploymentCapabilitiesStore } from '@/stores/deploymentCapabilities'
+import { docsUrl } from '@/utils/docsUrl'
 import {
   checkSandboxConfig,
   createSandboxConfig,
@@ -804,6 +827,11 @@ const deploymentCapabilities = useDeploymentCapabilitiesStore()
 const dockerBackendEnabled = computed(() =>
   deploymentCapabilities.isSupported('settings.sandbox.docker'),
 )
+// isSupported reads isDeploymentCapabilitySupported with the loaded map.
+// User allocation fails closed until the deployment reports it as supported.
+const userAllocationSupported = computed(() =>
+  deploymentCapabilities.isSupported('settings.sandbox.user_allocation'),
+)
 
 // The backend echoes stored secrets as this placeholder. It never leaves the
 // form as visible text: inputs stay empty and say "configured", and the
@@ -816,7 +844,7 @@ const isMaskedSecret = (value?: string) => value === secretPlaceholder
 // the sandbox account cannot write.
 const defaultDockerImage = 'wechatopenai/weknora-sandbox:main'
 
-const clusterGuideUrl = 'https://github.com/Tencent/WeKnora/blob/main/docs/sandbox-cluster.md'
+const clusterGuideUrl = docsUrl('sandboxDeployment')
 const e2bApiKeysUrl = 'https://e2b.dev/dashboard?tab=keys'
 
 const backendOptions = computed(() => {
@@ -851,6 +879,20 @@ const docker = reactive<SandboxDockerConfig>({})
 const storedSecrets = reactive({ cube: false, e2b: false })
 const envRows = ref<{ key: string; value: string; stored?: boolean }[]>([])
 const skillRollout = ref<'next_turn' | 'new_session'>('next_turn')
+const allocationMode = ref<'session' | 'user'>('session')
+const userAllocationPanelRef = ref<HTMLElement | null>(null)
+
+// The retention field is rendered below the fold. Selecting shared mode
+// grows the form; without a scroll the admin can save and never see it.
+watch(allocationMode, (mode, previous) => {
+  if (mode !== 'user' || previous === 'user') return
+  void nextTick(() => {
+    requestAnimationFrame(() => {
+      userAllocationPanelRef.value?.scrollIntoView({ behavior: 'smooth', block: 'end', inline: 'nearest' })
+    })
+  })
+})
+const userSandboxRetentionDays = ref<number>(7)
 // Both defaults are the zero value on the server too: egress allowed, inbound
 // requiring the per-sandbox credential. Inbound is not editable in this form.
 const denyEgressByDefault = ref(false)
@@ -1172,6 +1214,10 @@ function reset() {
     isMaskedSecret(value) ? { key, value: '', stored: true } : { key, value }
   ))
   skillRollout.value = cfg.skill_rollout === 'new_session' ? 'new_session' : 'next_turn'
+  allocationMode.value = cfg.allocation_mode === 'user' ? 'user' : 'session'
+  // Stored 0 means "use the default". The merge treats 0 as omitted, so the
+  // editor shows and sends 7 when the admin wants that default.
+  userSandboxRetentionDays.value = cfg.user_sandbox_empty_retention_days || 7
   const net = cfg.network || {}
   denyEgressByDefault.value = net.deny_egress_by_default === true
   allowOutRows.value = [...(net.allow_out || [])]
@@ -1547,6 +1593,9 @@ function collectPayload(): SandboxConfig {
     desktop_enabled: collectedDesktopEnabled(),
     env_vars: envVars,
     skill_rollout: skillRollout.value,
+    allocation_mode: allocationMode.value,
+    user_sandbox_empty_retention_days:
+      allocationMode.value === 'user' ? (userSandboxRetentionDays.value || 7) : undefined,
     network: collectNetworkPolicy(),
   }
   // Send only the selected backend's block so an unused one cannot fail
@@ -1797,7 +1846,7 @@ onUnmounted(stopTemplatePolling)
   gap: 8px;
   min-width: 0;
   color: var(--td-text-color-placeholder);
-  transition: color 0.15s ease;
+  transition: color var(--app-motion-fast) ease;
 
   /* Only the steps that draw a connector need to absorb the leftover width. */
   &:not(:last-child) {
@@ -1832,7 +1881,7 @@ onUnmounted(stopTemplatePolling)
     &:focus-visible {
       outline: 2px solid var(--td-brand-color);
       outline-offset: 2px;
-      border-radius: 4px;
+      border-radius: var(--app-radius-xs);
     }
   }
 }
@@ -1846,7 +1895,7 @@ onUnmounted(stopTemplatePolling)
   flex-shrink: 0;
   border: 1px solid currentColor;
   border-radius: 50%;
-  font-size: 11px;
+  font-size: var(--app-text-xs);
   font-weight: 600;
   line-height: 1;
 
@@ -1865,7 +1914,7 @@ onUnmounted(stopTemplatePolling)
 
 .sandbox-step__title {
   overflow: hidden;
-  font-size: 13px;
+  font-size: var(--app-text-md);
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1906,7 +1955,7 @@ onUnmounted(stopTemplatePolling)
 
   :deep(.t-form__label) {
     padding-bottom: 6px;
-    font-size: 13px;
+    font-size: var(--app-text-md);
     font-weight: 500;
     line-height: 1.4;
   }
@@ -1915,7 +1964,7 @@ onUnmounted(stopTemplatePolling)
   :deep(.t-input-number),
   :deep(.t-select) {
     width: 100%;
-    font-size: 13px;
+    font-size: var(--app-text-md);
   }
 }
 
@@ -1930,12 +1979,12 @@ onUnmounted(stopTemplatePolling)
   background: var(--td-bg-color-secondarycontainer);
 
   :deep(.t-alert__icon) {
-    font-size: 15px;
+    font-size: var(--app-text-lg);
   }
 
   :deep(.t-alert__message) {
     color: var(--td-text-color-secondary);
-    font-size: 12px;
+    font-size: var(--app-text-sm);
     line-height: 1.5;
   }
 }
@@ -1947,14 +1996,14 @@ onUnmounted(stopTemplatePolling)
   gap: 16px;
   padding: 10px 12px;
   border: 1px solid var(--td-component-stroke);
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   background: var(--td-bg-color-secondarycontainer);
 }
 
 .private-endpoint-row__title {
   margin: 0 0 3px;
   color: var(--td-text-color-primary);
-  font-size: 13px;
+  font-size: var(--app-text-md);
   font-weight: 600;
 }
 
@@ -1984,14 +2033,14 @@ onUnmounted(stopTemplatePolling)
 
 .backend-choice__name {
   color: var(--td-text-color-primary);
-  font-size: 13px;
+  font-size: var(--app-text-md);
   font-weight: 500;
   line-height: 1.4;
 }
 
 .backend-choice__desc {
   color: var(--td-text-color-secondary);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   line-height: 1.45;
   white-space: normal;
 }
@@ -2014,7 +2063,7 @@ onUnmounted(stopTemplatePolling)
   gap: 12px;
   padding: 12px;
   border: 1px solid var(--td-component-stroke);
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
   background: var(--td-bg-color-secondarycontainer);
 
   &.is-active {
@@ -2030,7 +2079,7 @@ onUnmounted(stopTemplatePolling)
   p {
     margin: 4px 0 0;
     color: var(--td-text-color-secondary);
-    font-size: 12px;
+    font-size: var(--app-text-sm);
     line-height: 1.5;
   }
 }
@@ -2042,7 +2091,7 @@ onUnmounted(stopTemplatePolling)
 }
 
 .weknora-template-card__title {
-  font-size: 13px;
+  font-size: var(--app-text-md);
   font-weight: 600;
 }
 
@@ -2054,9 +2103,9 @@ onUnmounted(stopTemplatePolling)
   width: 100%;
   min-height: 88px;
   border: 1px dashed var(--td-component-stroke);
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
   color: var(--td-text-color-secondary);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
 }
 
 .template-list {
@@ -2080,15 +2129,15 @@ onUnmounted(stopTemplatePolling)
   padding: 10px 12px;
   overflow: hidden;
   border: 1px solid var(--td-component-stroke);
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
   background: var(--td-bg-color-container);
   color: var(--td-text-color-primary);
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: border-color var(--app-motion-fast) ease, box-shadow var(--app-motion-fast) ease;
 
   &:hover:not(.is-disabled):not(.template-row--offer) {
-    border-color: var(--td-brand-color-3, var(--td-brand-color));
+    border-color: var(--td-brand-color-3);
   }
 
   &.is-active {
@@ -2116,7 +2165,7 @@ onUnmounted(stopTemplatePolling)
   height: 14px;
   margin-top: 3px;
   box-sizing: border-box;
-  border: 1.5px solid var(--td-border-level-2-color, var(--td-component-stroke));
+  border: 1.5px solid var(--td-border-level-2-color);
   border-radius: 50%;
   background: var(--td-bg-color-container);
 
@@ -2155,7 +2204,7 @@ onUnmounted(stopTemplatePolling)
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
-  font-size: 13px;
+  font-size: var(--app-text-md);
   font-weight: 600;
   line-height: 22px;
   text-overflow: ellipsis;
@@ -2198,7 +2247,7 @@ onUnmounted(stopTemplatePolling)
 
   dt {
     color: var(--td-text-color-placeholder);
-    font-size: 11px;
+    font-size: var(--app-text-xs);
     line-height: 18px;
     white-space: nowrap;
   }
@@ -2208,14 +2257,14 @@ onUnmounted(stopTemplatePolling)
     min-width: 0;
     overflow: hidden;
     color: var(--td-text-color-secondary);
-    font-size: 12px;
+    font-size: var(--app-text-sm);
     line-height: 18px;
     text-overflow: ellipsis;
     white-space: nowrap;
 
     &.is-mono {
-      font-family: var(--td-font-family-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-      font-size: 11px;
+      font-family: var(--td-font-family-mono);
+      font-size: var(--app-text-xs);
     }
   }
 }
@@ -2224,7 +2273,7 @@ onUnmounted(stopTemplatePolling)
   margin: 0;
   overflow-wrap: anywhere;
   color: var(--td-text-color-placeholder);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   line-height: 1.5;
 
   &--error {
@@ -2251,7 +2300,7 @@ onUnmounted(stopTemplatePolling)
   gap: 5px;
   margin-top: -4px;
   color: var(--td-brand-color);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   text-decoration: none;
 
   &:hover {
@@ -2272,7 +2321,7 @@ onUnmounted(stopTemplatePolling)
 }
 
 .net-list__title {
-  font-size: 13px;
+  font-size: var(--app-text-md);
   font-weight: 600;
   color: var(--td-text-color-primary);
 }
@@ -2295,7 +2344,7 @@ onUnmounted(stopTemplatePolling)
 
 .net-rule {
   border: 1px solid var(--td-component-border);
-  border-radius: 6px;
+  border-radius: var(--app-radius-sm);
   padding: 12px;
   margin-bottom: 12px;
 }
@@ -2304,7 +2353,7 @@ onUnmounted(stopTemplatePolling)
   padding: 0;
   margin-bottom: 2px;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--app-radius-xs);
 }
 
 .net-rule--collapsible.is-open {
@@ -2336,7 +2385,7 @@ onUnmounted(stopTemplatePolling)
   background: transparent;
   color: var(--td-text-color-secondary);
   cursor: pointer;
-  border-radius: 4px;
+  border-radius: var(--app-radius-xs);
   text-align: left;
 }
 
@@ -2350,7 +2399,7 @@ onUnmounted(stopTemplatePolling)
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   line-height: 18px;
   color: var(--td-text-color-primary);
 }
@@ -2371,7 +2420,7 @@ onUnmounted(stopTemplatePolling)
   background: transparent;
   color: var(--td-text-color-placeholder);
   cursor: pointer;
-  border-radius: 4px;
+  border-radius: var(--app-radius-xs);
 }
 
 .net-rule__move:hover:not(:disabled) {
@@ -2415,13 +2464,14 @@ onUnmounted(stopTemplatePolling)
 .env-empty {
   padding: 18px;
   border: 1px dashed var(--td-component-stroke);
-  border-radius: 8px;
+  border-radius: var(--app-radius-md);
   color: var(--td-text-color-placeholder);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   text-align: center;
 }
 
-.skill-rollout-group {
+.skill-rollout-group,
+.allocation-mode-group {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -2431,7 +2481,7 @@ onUnmounted(stopTemplatePolling)
 .section-help {
   margin: 0;
   color: var(--td-text-color-placeholder);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   line-height: 1.5;
 
   &--under-title {
@@ -2461,7 +2511,7 @@ onUnmounted(stopTemplatePolling)
   gap: 6px;
   margin: 0;
   color: var(--td-text-color-primary);
-  font-size: 13px;
+  font-size: var(--app-text-md);
   font-weight: 600;
   line-height: 1.45;
 
@@ -2478,7 +2528,7 @@ onUnmounted(stopTemplatePolling)
 .check-result__hint {
   margin: 0;
   color: var(--td-text-color-secondary);
-  font-size: 12px;
+  font-size: var(--app-text-sm);
   line-height: 1.55;
 }
 
@@ -2497,7 +2547,7 @@ onUnmounted(stopTemplatePolling)
   gap: 8px;
   flex-wrap: wrap;
   padding: 2px 0;
-  font-size: 12px;
+  font-size: var(--app-text-sm);
 }
 
 .check-item .ok {
@@ -2550,7 +2600,7 @@ onUnmounted(stopTemplatePolling)
   }
 
   .sandbox-step__title {
-    font-size: 12px;
+    font-size: var(--app-text-sm);
   }
 
   .template-row__fields {

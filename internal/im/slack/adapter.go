@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 
@@ -99,9 +100,10 @@ func (a *Adapter) Platform() im.Platform {
 
 func (a *Adapter) VerifyCallback(c *gin.Context) error {
 	if a.signingSecret == "" {
-		return nil
+		return fmt.Errorf("webhook verification secret is required")
 	}
 
+	im.LimitWebhookBody(c)
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		return fmt.Errorf("read body: %w", err)
@@ -123,6 +125,7 @@ func (a *Adapter) VerifyCallback(c *gin.Context) error {
 }
 
 func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
+	im.LimitWebhookBody(c)
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		return nil, fmt.Errorf("read body: %w", err)
@@ -171,6 +174,7 @@ func (a *Adapter) ParseCallback(c *gin.Context) (*im.IncomingMessage, error) {
 }
 
 func (a *Adapter) HandleURLVerification(c *gin.Context) bool {
+	im.LimitWebhookBody(c)
 	bodyBytes, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		return false
@@ -230,7 +234,7 @@ func (a *Adapter) StartStream(ctx context.Context, incoming *im.IncomingMessage)
 		channelID = incoming.UserID
 	}
 
-	options := []slack.MsgOption{slack.MsgOptionText("正在思考...", false)}
+	options := []slack.MsgOption{slack.MsgOptionText(im.ThinkingPlaceholder(ctx), false)}
 	if incoming.MessageID != "" {
 		options = append(options, slack.MsgOptionTS(incoming.MessageID))
 	}
@@ -255,6 +259,15 @@ func (a *Adapter) StartStream(ctx context.Context, incoming *im.IncomingMessage)
 }
 
 func (a *Adapter) UpdateStreamContent(ctx context.Context, incoming *im.IncomingMessage, streamID string, fullContent string) error {
+	err := a.updateStreamContent(ctx, streamID, fullContent)
+	if err != nil {
+		logger.Warnf(ctx, "[Slack] Failed to update stream content: %v", err)
+	}
+	// Intermediate edits are best-effort; the final edit reports its error.
+	return nil
+}
+
+func (a *Adapter) updateStreamContent(ctx context.Context, streamID string, fullContent string) error {
 	if fullContent == "" {
 		return nil
 	}
@@ -274,14 +287,22 @@ func (a *Adapter) UpdateStreamContent(ctx context.Context, incoming *im.Incoming
 	state.mu.Unlock()
 
 	_, _, _, err := a.api.UpdateMessageContext(ctx, channel, ts, slack.MsgOptionText(fullContent, false))
-	if err != nil {
-		logger.Warnf(ctx, "[Slack] Failed to update stream content: %v", err)
-	}
-	return nil
+	return err
 }
 
 func (a *Adapter) FinalizeStream(ctx context.Context, incoming *im.IncomingMessage, streamID string, finalContent string) error {
-	return a.UpdateStreamContent(ctx, incoming, streamID, finalContent)
+	err := a.updateStreamContent(ctx, streamID, finalContent)
+	if err != nil {
+		err = a.updateStreamContent(ctx, streamID, finalContent) // retry once
+	}
+	if err != nil {
+		// The IM service falls back to a plain reply, so drop the stream:
+		// EndStream must not send the answer a second time.
+		slackStreamsMu.Lock()
+		delete(slackStreams, streamID)
+		slackStreamsMu.Unlock()
+	}
+	return err
 }
 
 func (a *Adapter) SendStreamChunk(ctx context.Context, incoming *im.IncomingMessage, streamID string, content string) error {
@@ -333,6 +354,11 @@ func (a *Adapter) DownloadFile(ctx context.Context, msg *im.IncomingMessage) (io
 		return nil, "", fmt.Errorf("no download URL available for file %s", msg.FileKey)
 	}
 
+	u, err := url.Parse(downloadURL)
+	if err != nil || !isTrustedFileDownloadURL(u) {
+		return nil, "", fmt.Errorf("untrusted Slack file download URL")
+	}
+
 	pr, pw := io.Pipe()
 	go func() {
 		err := a.api.GetFileContext(ctx, downloadURL, pw)
@@ -340,4 +366,21 @@ func (a *Adapter) DownloadFile(ctx context.Context, msg *im.IncomingMessage) (io
 	}()
 
 	return pr, msg.FileName, nil
+}
+
+// isTrustedFileDownloadURL accepts private download endpoints, not public
+// permalinks or workspace pages. The SDK attaches the bot token to this URL.
+func isTrustedFileDownloadURL(u *url.URL) bool {
+	if u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "files.slack.com":
+		return true
+	case "slack.com":
+		// Legacy private download URLs remain documented in files.sharedPublicURL.
+		return strings.HasPrefix(u.Path, "/files-pri/")
+	default:
+		return false
+	}
 }

@@ -6,7 +6,7 @@ import test from 'node:test'
 import { makeSteerClientId } from '../../utils/steerId.ts'
 import ts from 'typescript'
 import { reactive } from 'vue'
-import { previewSteerMessage, discardSteerPreview, forkAfterInjectedUser, reconcileSteerMessageId } from '../../utils/steerStreamFork.ts'
+import { previewSteerMessage, discardSteerPreview, forkAfterInjectedUser, reconcileSteerMessageId, persistedAssistantId } from '../../utils/steerStreamFork.ts'
 
 const source = readFileSync(new URL('./index.vue', import.meta.url), 'utf8')
 const handlers = source.slice(source.indexOf('const dropSteerQueueItem ='), source.indexOf('let attachingSteerFollowUp ='))
@@ -19,15 +19,30 @@ function harness(overrides = {}) {
   const state = {
     session_id: { value: 'session' }, currentAssistantMessageId: { value: 'assistant' },
     isReplying: { value: true }, isStreaming: { value: true },
+    composerLocked: { value: false },
     steerQueue: { value: [] }, messagesList: reactive([]), crypto: webcrypto, makeSteerClientId,
     previewSteerMessage, discardSteerPreview, reconcileSteerMessageId,
     scrollToBottom() {}, sendMsg() { throw new Error('must not start a second run') },
     MessagePlugin: { info() {}, error() {} }, t: key => key,
     console: { error() {} }, ...overrides,
   }
-  const actions = vm.runInNewContext(`${handlers}\n({ handleSteerMsg, handlePromoteSteer, handleRetrySteer, handleRemoveSteer })`, state)
+  const actions = vm.runInNewContext(
+    ts.transpile(`${handlers}\n({ handleSteerMsg, handlePromoteSteer, handleRetrySteer, handleRemoveSteer })`),
+    state,
+  )
   return { ...actions, state }
 }
+
+test('locked composer drops a steer without touching the queue', async () => {
+  let called = 0
+  const h = harness({
+    composerLocked: { value: true },
+    steerSession: async () => { called += 1; return { status: 'queued' } },
+  })
+  await h.handleSteerMsg('queued')
+  assert.equal(called, 0)
+  assert.equal(h.state.steerQueue.value.length, 0)
+})
 
 test('default after stays below; promotion immediately moves it into the transcript', async () => {
   const request = deferred(), promote = deferred()
@@ -99,7 +114,9 @@ const streamSource = readFileSync(new URL('../../composables/useChatStreamHandle
 const receiptStart = streamSource.indexOf("case 'user_message_injected': {")
 const receiptEnd = streamSource.indexOf("case 'complete':", receiptStart)
 assert.ok(receiptStart >= 0 && receiptEnd > receiptStart)
-const receipt = ts.transpile(`() => { switch ('user_message_injected') {
+const consolidation = streamSource.slice(streamSource.indexOf('const consolidateCollaborationStatus ='), streamSource.indexOf('const reconstructEventStreamFromSteps ='))
+const receipt = ts.transpile(`() => { ${consolidation}
+switch ('user_message_injected') {
   ${streamSource.slice(receiptStart, receiptEnd)}
 } }`)
 
@@ -107,9 +124,9 @@ function receiveInjection(h, steerId, userId) {
   vm.runInNewContext(receipt, {
     messagesList: h.state.messagesList,
     message: h.state.messagesList.findLast(m => m.role === 'assistant'),
-    dataPayload: { steer_id: steerId, user_message_id: userId, content: '写到Docx' },
-    data: {}, dataId: 'request', replaySegments: new Map(),
-    forkAfterInjectedUser, log() {}, emitMessageCreated() {}, onAgentChunkBound() {},
+    data: { response_type: 'user_message_injected', data: { steer_id: steerId, user_message_id: userId, content: '写到Docx' } },
+    dataId: 'request', replaySegments: new Map(),
+    forkAfterInjectedUser, persistedAssistantId, log() {}, emitMessageCreated() {}, onAgentChunkBound() {},
     onUserMessageInjected(id) {
       const index = h.state.steerQueue.value.findIndex(item => item.steer_id === id)
       if (index >= 0) h.state.steerQueue.value.splice(index, 1)

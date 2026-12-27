@@ -95,19 +95,129 @@ func ResolveKBFile(
 	return file, nil
 }
 
+// ResolveEmbedFile authorizes a file requested through the anonymous embed
+// proxy. The embed token only proves "this visitor may talk to this channel";
+// it says nothing about which stored object the visitor may read. A file is
+// therefore served only when the resource catalog binds it to a live knowledge
+// document of a KB the channel's agent can retrieve from — the same scope the
+// chunk proxy applies — and it is always executed under the resource-owning
+// tenant.
+func ResolveEmbedFile(
+	ctx context.Context,
+	tenantID uint64,
+	scope types.EmbedFileScope,
+	reference string,
+	catalog FileCatalog,
+	bindings interfaces.KBResourceLookup,
+	tenantBindings interfaces.TenantKBResourceLookup,
+) (FileAccess, error) {
+	// Refuse before touching storage: a channel that may serve nothing must
+	// not even reveal whether a reference exists.
+	if !scope.Allowed || catalog == nil {
+		return FileAccess{}, ErrForbidden
+	}
+	file, resource, err := resolveFile(ctx, catalog, reference)
+	if err != nil {
+		return FileAccess{}, err
+	}
+	// The owner is the registered resource's workspace; embed visitors never
+	// choose it. Falling back to the channel tenant would re-create the
+	// cross-object read this guard exists to stop.
+	if resource == nil || resource.TenantID == 0 || resource.TenantID != tenantID {
+		return FileAccess{}, ErrNotFound
+	}
+	// A live knowledge binding is the access decision here, so the path only
+	// has to belong to the same workspace. Unlike the KB proxy this surface
+	// also serves registered knowledge uploads (not only exports/), which is
+	// safe precisely because the binding names the document.
+	if err := secutils.ValidateStoragePathTenant(file.Path, tenantID); err != nil {
+		return FileAccess{}, ErrForbidden
+	}
+	if bindings == nil {
+		return FileAccess{}, ErrForbidden
+	}
+	if len(scope.KnowledgeBaseIDs) == 0 {
+		// Without the tenant-wide lookup the caller cannot prove a KB binding,
+		// so deny rather than fall back to "same workspace is enough".
+		if tenantBindings == nil {
+			return FileAccess{}, ErrForbidden
+		}
+		bound, err := tenantBindings.IsReferencedByTenantKnowledgeBase(ctx, tenantID, reference)
+		if err != nil {
+			return FileAccess{}, fmt.Errorf("check embed file binding: %w", err)
+		}
+		if !bound {
+			return FileAccess{}, ErrForbidden
+		}
+	} else {
+		bound := false
+		for _, kbID := range scope.KnowledgeBaseIDs {
+			ok, err := bindings.IsReferencedByKnowledgeBase(ctx, tenantID, kbID, reference)
+			if err != nil {
+				return FileAccess{}, fmt.Errorf("check embed file binding: %w", err)
+			}
+			if ok {
+				bound = true
+				break
+			}
+		}
+		if !bound {
+			return FileAccess{}, ErrForbidden
+		}
+	}
+	file.OwnerTenantID = tenantID
+	return file, nil
+}
+
+// artifactRefState says whether a reference names one of this message's
+// artifacts, and if so whether the user has deleted it.
+type artifactRefState int
+
+const (
+	artifactRefNone artifactRefState = iota
+	artifactRefLive
+	artifactRefDeleted
+)
+
+// artifactReferenceState resolves a reference against the message's artifacts.
+// A live row anywhere in the list wins over a tombstone: the same file can be
+// attached twice at different positions, and one of them still being there
+// means the message really does still offer it.
+func artifactReferenceState(message *types.Message, reference string) artifactRefState {
+	state := artifactRefNone
+	for _, artifact := range message.Artifacts {
+		if artifact.URL != reference {
+			continue
+		}
+		if !artifact.Deleted() {
+			return artifactRefLive
+		}
+		state = artifactRefDeleted
+	}
+	return state
+}
+
 // MessageReferencesFile examines only persisted rendering/output fields. Tool
 // arguments and request metadata are not evidence of a returned file.
 func MessageReferencesFile(message *types.Message, reference string) bool {
 	if message == nil {
 		return false
 	}
-	if types.ContainsStorageReference(message.Content, reference) {
+	// Artifacts are checked before the answer text, and a deleted one is a hard
+	// no. Deleting a generated file does not rewrite the answer that produced
+	// it, so its `resource://` handle is still sitting in message.Content; if
+	// the text were consulted first, the message-scoped file proxy would keep
+	// serving a file the user deleted — including to a shared-agent visitor,
+	// and including the case where the bytes survived because a knowledge entry
+	// still holds them. Those other owners have their own access paths.
+	switch artifactReferenceState(message, reference) {
+	case artifactRefDeleted:
+		return false
+	case artifactRefLive:
 		return true
 	}
-	for _, artifact := range message.Artifacts {
-		if artifact.URL == reference {
-			return true
-		}
+	if types.ContainsStorageReference(message.Content, reference) {
+		return true
 	}
 	for _, value := range []interface{}{message.KnowledgeReferences, message.Images} {
 		data, _ := json.Marshal(value)
@@ -240,6 +350,11 @@ func ResolveMessageArtifact(ctx context.Context, message *types.Message, index i
 		return FileAccess{}, ErrNotFound
 	}
 	artifact := message.Artifacts[index]
+	// Tombstones keep their slot so the indices of later artifacts stay put;
+	// they are not downloadable through any path, shared or owned.
+	if artifact.Deleted() {
+		return FileAccess{}, ErrNotFound
+	}
 	file, resource, err := resolveFile(ctx, catalog, artifact.URL)
 	if err != nil {
 		return FileAccess{}, err

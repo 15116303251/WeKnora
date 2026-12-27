@@ -132,7 +132,7 @@ func (r *knowledgeBaseRepository) SetUserKBPin(
 		TenantID: tenantID,
 		UserID:   userID,
 		KBID:     kbID,
-		PinnedAt: time.Now(),
+		PinnedAt: time.Now().UTC(),
 	}
 	if err := r.db.WithContext(ctx).
 		Where("tenant_id = ? AND user_id = ? AND kb_id = ?", tenantID, userID, kbID).
@@ -170,6 +170,27 @@ func (r *knowledgeBaseRepository) ListUserKBPinIDs(
 // UpdateKnowledgeBase updates a knowledge base
 func (r *knowledgeBaseRepository) UpdateKnowledgeBase(ctx context.Context, kb *types.KnowledgeBase) error {
 	return r.db.WithContext(ctx).Save(kb).Error
+}
+
+// UpdateKnowledgeBaseGeneratedProfile writes the generated_profile column
+// only. The rest of the row is left untouched so a settings save that lands
+// while a profile is being generated is not overwritten by the worker.
+func (r *knowledgeBaseRepository) UpdateKnowledgeBaseGeneratedProfile(
+	ctx context.Context, id string, profile *types.KnowledgeBaseProfile,
+) error {
+	if id == "" {
+		return errors.New("knowledge base ID cannot be empty")
+	}
+	var value interface{}
+	if profile != nil {
+		value = *profile
+	}
+	return r.db.WithContext(ctx).Model(&types.KnowledgeBase{}).
+		Where("id = ?", id).
+		Updates(map[string]interface{}{
+			"generated_profile": value,
+			"updated_at":        time.Now().UTC(),
+		}).Error
 }
 
 // DeleteKnowledgeBase deletes a knowledge base
@@ -230,6 +251,7 @@ func (r *knowledgeBaseRepository) ListModelUsages(
 		Select(
 			"id", "name", "embedding_model_id", "summary_model_id",
 			"image_processing_config", "vlm_config", "asr_config", "wiki_config", "auto_tag_config",
+			"question_generation_config",
 		).
 		Where("tenant_id = ?", tenantID)
 	query = scopeKnowledgeBasesByModelID(query, modelID)
