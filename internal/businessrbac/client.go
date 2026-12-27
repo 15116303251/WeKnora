@@ -122,7 +122,10 @@ func BusinessLogin(ctx context.Context, username, password string) (*LoginResult
 	if err != nil {
 		return nil, err
 	}
-	user, err := store.UpsertUser(ctx, ExternalUserID(claims.UserID), claims.Username, "", true, workspace.ID)
+	// workspaceRole hint from the JWT roleCodes (UI display only; the S3
+	// permission-code sync remains the authoritative source).
+	user, err := store.UpsertUser(ctx, ExternalUserID(claims.UserID), claims.Username, "", true, workspace.ID,
+		strings.Join(claims.RoleCodes, ","))
 	if err != nil {
 		return nil, err
 	}

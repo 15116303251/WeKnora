@@ -66,7 +66,12 @@ func (s *Store) GetTenantByExternalID(ctx context.Context, externalTenantID uint
 // memberships, sessions and memory_items.subject_id stay intact; re-enabling
 // reuses the same UUID. Synthetic username/email avoid collisions with native
 // WeKnora users (users.username / users.email are NOT NULL UNIQUE).
-func (s *Store) UpsertUser(ctx context.Context, externalUserID, username, email string, active bool, tenantID uint64) (*types.User, error) {
+//
+// workspaceRole ("admin" | "contributor") drives the tenant_members row so
+// the WeKnora frontend shows or hides management controls. It is presentation
+// only: every real action is still authorized by the business system's
+// /api/ai/internal/authorize callback (fail-closed).
+func (s *Store) UpsertUser(ctx context.Context, externalUserID, username, email string, active bool, tenantID uint64, workspaceRole string) (*types.User, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("business mapping store unavailable")
 	}
@@ -92,6 +97,17 @@ func (s *Store) UpsertUser(ctx context.Context, externalUserID, username, email 
 		if err := s.db.WithContext(ctx).Model(&types.User{}).Where("id = ?", user.ID).Updates(updates).Error; err != nil {
 			return nil, err
 		}
+		// Workspace reassignment: drop the membership of the previous
+		// workspace so the old tenant no longer lists this shadow user.
+		if tenantID > 0 && user.TenantID != 0 && user.TenantID != tenantID {
+			if err := s.db.WithContext(ctx).Where("user_id = ? AND tenant_id = ?", user.ID, user.TenantID).
+				Delete(&types.TenantMember{}).Error; err != nil {
+				return nil, err
+			}
+		}
+		if err := s.syncMembership(ctx, user.ID, tenantID, membershipRole(workspaceRole), active); err != nil {
+			return nil, err
+		}
 		return s.GetUserByExternalID(ctx, externalUserID)
 	}
 
@@ -110,7 +126,84 @@ func (s *Store) UpsertUser(ctx context.Context, externalUserID, username, email 
 	if err := s.db.WithContext(ctx).Create(created).Error; err != nil {
 		return nil, fmt.Errorf("create shadow user %s: %w", externalUserID, err)
 	}
+	if err := s.syncMembership(ctx, created.ID, tenantID, membershipRole(workspaceRole), active); err != nil {
+		return nil, err
+	}
 	return created, nil
+}
+
+// membershipRole maps a business-side role hint onto WeKnora TenantRole.
+// Two hint forms exist:
+//   - "admin" / "contributor" — the S3 permission-code sync (authoritative)
+//   - comma-joined business role codes from the login JWT (e.g. "ADMIN,OPS"),
+//     where any ADMIN/SUPER_ADMIN segment grants the UI admin hint
+//
+// The result only toggles WeKnora frontend management controls; real
+// permissions always come from the /authorize callback. Unknown values
+// degrade to contributor (least UI privilege).
+func membershipRole(workspaceRole string) types.TenantRole {
+	hint := strings.TrimSpace(workspaceRole)
+	if hint == "" {
+		return types.TenantRoleContributor
+	}
+	for _, seg := range strings.FieldsFunc(hint, func(r rune) bool {
+		return r == ',' || r == ' ' || r == ';'
+	}) {
+		seg = strings.ToUpper(strings.TrimSpace(seg))
+		if seg == "ADMIN" || seg == "SUPER_ADMIN" {
+			return types.TenantRoleAdmin
+		}
+	}
+	if strings.EqualFold(hint, "admin") {
+		return types.TenantRoleAdmin
+	}
+	return types.TenantRoleContributor
+}
+
+// syncMembership upserts the tenant_members row backing the shadow user's
+// workspace membership. Deactivated users get status=suspended (row kept for
+// audit); re-activation restores it. Soft-deleted rows are revived instead of
+// duplicated, respecting the partial unique index.
+func (s *Store) syncMembership(ctx context.Context, userID string, tenantID uint64, role types.TenantRole, active bool) error {
+	if s == nil || s.db == nil || tenantID == 0 || userID == "" {
+		return nil
+	}
+	status := types.TenantMemberStatusActive
+	if !active {
+		status = types.TenantMemberStatusSuspended
+	}
+	var m types.TenantMember
+	err := s.db.WithContext(ctx).Unscoped().
+		Where("user_id = ? AND tenant_id = ?", userID, tenantID).First(&m).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		now := time.Now().UTC()
+		member := &types.TenantMember{
+			UserID:    userID,
+			TenantID:  tenantID,
+			Role:      role,
+			Status:    status,
+			JoinedAt:  now,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if err := s.db.WithContext(ctx).Create(member).Error; err != nil {
+			return fmt.Errorf("create tenant member %s@%d: %w", userID, tenantID, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	updates := map[string]interface{}{
+		"role":       role,
+		"status":     status,
+		"updated_at": time.Now().UTC(),
+	}
+	if m.DeletedAt.Valid {
+		updates["deleted_at"] = nil
+	}
+	return s.db.WithContext(ctx).Unscoped().Model(&types.TenantMember{}).
+		Where("id = ?", m.ID).Updates(updates).Error
 }
 
 // UpsertTenant binds a WeKnora workspace 1:1 to sys_tenant.id.

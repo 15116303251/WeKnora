@@ -19,7 +19,11 @@ type BusinessSyncRequest struct {
 	ExternalTenantID int64  `json:"externalTenantId"`
 	Username         string `json:"username"`
 	Name             string `json:"name"`
-	Active           *bool  `json:"active"`
+	// WorkspaceRole is a UI hint from the business system ("admin" grants
+	// management controls in the WeKnora frontend). It never grants real
+	// permissions: actions stay behind the /authorize callback.
+	WorkspaceRole string `json:"workspaceRole"`
+	Active        *bool  `json:"active"`
 }
 
 // RegisterBusinessRBACRoutes registers the internal S3 sync endpoint. It is
@@ -72,7 +76,7 @@ func RegisterBusinessRBACRoutes(r *gin.Engine) {
 				}
 				tenantID = workspace.ID
 			}
-			user, err := store.UpsertUser(ctx, externalID, req.Username, "", active, tenantID)
+			user, err := store.UpsertUser(ctx, externalID, req.Username, "", active, tenantID, req.WorkspaceRole)
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
 				return
