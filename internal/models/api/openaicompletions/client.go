@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Tencent/WeKnora/internal/logger"
@@ -48,10 +49,17 @@ func (c *Client) send(
 	if err != nil {
 		return nil, nil, err
 	}
+	meta := applyCallerIdentity(ctx, body)
 	url := c.url()
 	req, data, err := c.cfg.Endpoint.NewRequest(ctx, url, body, stream)
 	if err != nil {
 		return nil, nil, err
+	}
+	if meta != nil {
+		// LiteLLM official channel: header value lands in spend_logs.metadata.spend_logs_metadata.
+		if raw, mErr := json.Marshal(meta); mErr == nil {
+			req.Header.Set("x-litellm-spend-logs-metadata", string(raw))
+		}
 	}
 	if c.cfg.Settings.PromptCacheKey {
 		key := c.cfg.SessionID
@@ -66,6 +74,42 @@ func (c *Client) send(
 		return nil, data, err
 	}
 	return resp, data, nil
+}
+
+// applyCallerIdentity injects the verified business identity into the
+// OpenAI-compatible request for LiteLLM spend-log attribution. It only fires
+// for business-RBAC sessions (users.external_user_id != nil), so native
+// WeKnora sessions and direct vendor endpoints are untouched and WeKnora
+// internal UUIDs are never reported as business user IDs.
+//
+// Request body "user" is the OpenAI standard field (LiteLLM stores it in
+// end_user); the returned map is sent via x-litellm-spend-logs-metadata so
+// LiteLLM persists it under spend_logs.metadata.spend_logs_metadata.
+func applyCallerIdentity(ctx context.Context, body map[string]any) map[string]any {
+	u, ok := ctx.Value(types.UserContextKey).(*types.User)
+	if !ok || u == nil || u.ExternalUserID == nil {
+		return nil
+	}
+	externalUserID := strings.TrimSpace(*u.ExternalUserID)
+	if externalUserID == "" {
+		return nil
+	}
+	body["user"] = externalUserID
+
+	// Business-RBAC WeKnora sessions always come from the business sys_user
+	// (ADMIN); WX_USER never enters WeKnora.
+	meta := map[string]any{"user_type": "ADMIN"}
+	if t, ok := ctx.Value(types.TenantInfoContextKey).(*types.Tenant); ok && t != nil &&
+		t.ExternalTenantID != nil && *t.ExternalTenantID > 0 {
+		meta["tenant_id"] = strconv.FormatInt(*t.ExternalTenantID, 10)
+	}
+	if sid, ok := types.SessionIDFromContext(ctx); ok {
+		meta["session_id"] = sid
+	}
+	if rid, ok := types.RequestIDFromContext(ctx); ok {
+		meta["request_id"] = rid
+	}
+	return meta
 }
 
 // Chat performs a non-streaming completion.

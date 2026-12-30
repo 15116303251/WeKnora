@@ -96,6 +96,14 @@ func BusinessAuthorize() gin.HandlerFunc {
 			c.Next()
 			return
 		}
+		// Platform-level management keys (POST /api/v1/system/admin/api-keys)
+		// are an operations channel for bootstrap model configuration only.
+		// They carry no business identity and are bounded by their own
+		// capabilities, so they bypass the business-JWT callback.
+		if scope, ok := types.TenantAPIKeyScopeFromContext(c.Request.Context()); ok && scope.IsPlatform() {
+			c.Next()
+			return
+		}
 		rawJWT, _ := c.Get(string(businessrbac.RawJWTKey))
 		raw, _ := rawJWT.(string)
 		if raw == "" {

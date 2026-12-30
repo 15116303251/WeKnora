@@ -179,8 +179,20 @@ func Auth(
 		}
 
 		// Hard constraint 4: tenant API keys are not a business authorization
-		// channel in business RBAC mode.
+		// channel in business RBAC mode. Platform-level management keys
+		// (POST /api/v1/system/admin/api-keys) are an operations channel for
+		// bootstrap model configuration only, bounded by their capabilities,
+		// and never carry business identity.
 		if businessrbac.Enabled() {
+			if apiKey := c.GetHeader("X-API-Key"); apiKey != "" && apiKeyService != nil {
+				if key, err := apiKeyService.AuthenticateAPIKey(c.Request.Context(), apiKey);
+					err == nil && key != nil && key.IsPlatform() {
+					if authenticateAPIKeyRequest(c, tenantService, userService, apiKeyService, apiKey) {
+						c.Next()
+					}
+					return
+				}
+			}
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized: API key channel disabled"})
 			c.Abort()
 			return

@@ -1,4 +1,4 @@
--- Migration 000148: business RBAC identity mapping (v1.1 通用 RBAC 嵌入方案)
+-- Migration 000149: business RBAC identity mapping (v1.1 通用 RBAC 嵌入方案)
 --
 -- WeKnora keeps its internal UUID user rows and integer workspace IDs because
 -- memberships / sessions / memory_items.subject_id reference them. The
@@ -15,7 +15,7 @@
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'users') THEN
-        RAISE NOTICE '[Migration 000148] users absent · skipping';
+        RAISE NOTICE '[Migration 000149] users absent · skipping';
         RETURN;
     END IF;
 
@@ -37,5 +37,5 @@ BEGIN
             WHERE external_tenant_id IS NOT NULL;
     END IF;
 
-    RAISE NOTICE '[Migration 000148] business RBAC technical mapping columns ready';
+    RAISE NOTICE '[Migration 000149] business RBAC technical mapping columns ready';
 END $$;

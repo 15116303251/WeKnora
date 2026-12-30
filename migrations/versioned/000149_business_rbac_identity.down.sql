@@ -1,4 +1,4 @@
--- Reverse 000096: drop the technical mapping columns and indexes.
+-- Reverse 000149: drop the technical mapping columns and indexes.
 DO $$
 BEGIN
     DROP INDEX IF EXISTS idx_users_external_user_id;
