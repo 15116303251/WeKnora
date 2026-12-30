@@ -41,6 +41,12 @@ services:
       dockerfile: docker/Dockerfile.app
       args:
         - APK_MIRROR_ARG=${APK_MIRROR_ARG:-}
+        # Go module proxy for building from source; defaults to a China-friendly mirror.
+        - GOPROXY_ARG=${GOPROXY_ARG:-https://goproxy.cn,direct}
+        - GOPRIVATE_ARG=${GOPRIVATE_ARG:-}
+        - BROWSERSKILL_ARCHIVE_URL=${BROWSERSKILL_ARCHIVE_URL:-}
+        - NPM_REGISTRY_ARG=${NPM_REGISTRY_ARG:-https://registry.npmmirror.com}
+        - CARGO_MIRROR_ARG=${CARGO_MIRROR_ARG:-https://rsproxy.cn/index/}
         - WITH_ANYDOC=${WITH_ANYDOC:-1}
         # Build metadata shown on the system-info page. start_all.sh injects
         # these from git and the VERSION file; with a plain `docker compose

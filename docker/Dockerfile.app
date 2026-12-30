@@ -18,9 +18,19 @@ RUN if [ -n "$APK_MIRROR_ARG" ]; then \
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
 ENV PATH=/usr/local/cargo/bin:$PATH
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+# Optional registry mirrors for pnpm and cargo (set to "direct" / official URLs to disable).
+ARG NPM_REGISTRY_ARG=https://registry.npmmirror.com
+ARG CARGO_MIRROR_ARG=https://rsproxy.cn/index/
+ENV NPM_CONFIG_REGISTRY=${NPM_REGISTRY_ARG}
+RUN if [ "$CARGO_MIRROR_ARG" != "direct" ]; then \
+        printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n\n[source.rsproxy-sparse]\nregistry = "sparse+%s"\n' \
+            "$CARGO_MIRROR_ARG" > "${CARGO_HOME}/config.toml"; \
+    fi
 COPY scripts/build_browserskill.sh scripts/browserskill-release.json ./scripts/
 ARG TARGETOS
 ARG TARGETARCH
+ARG BROWSERSKILL_ARCHIVE_URL
+ENV BROWSERSKILL_ARCHIVE_URL=${BROWSERSKILL_ARCHIVE_URL}
 RUN bash scripts/build_browserskill.sh /opt/weknora/browserskill "${TARGETOS}/${TARGETARCH}"
 
 # Build stage
@@ -30,7 +40,7 @@ WORKDIR /app
 
 # 通过构建参数接收敏感信息
 ARG GOPRIVATE_ARG
-ARG GOPROXY_ARG
+ARG GOPROXY_ARG=https://goproxy.cn,direct
 ARG GOSUMDB_ARG=off
 ARG APK_MIRROR_ARG
 
@@ -47,7 +57,8 @@ RUN if [ -n "$APK_MIRROR_ARG" ]; then \
     apt-get install -y git build-essential libsqlite3-dev curl
 
 # Install migrate tool
-RUN go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
 
 # Copy go mod files. go.mod replace-points anydoc at ./third_party/anydoc-go,
 # so that module's go.mod must exist before `go mod download`.

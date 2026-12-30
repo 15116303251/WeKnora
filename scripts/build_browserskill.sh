@@ -32,8 +32,25 @@ output_dir="$(cd "$output_dir" && pwd)"
 build_dir="$(mktemp -d /tmp/weknora-bsk-build.XXXXXX)"
 trap 'rm -rf "$build_dir"' EXIT
 
-git clone --no-checkout https://github.com/Tencent/BrowserSkill.git "$build_dir/source"
-git -C "$build_dir/source" checkout --detach "$source_commit"
+# Fetch the pinned commit as a single archive instead of cloning full history:
+# long git pack transfers over unstable links frequently end with TLS/early-EOF errors.
+fetch_archive() {
+    curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 \
+        --connect-timeout 20 --max-time 600 \
+        -o "$build_dir/source.tar.gz" "$1"
+}
+default_archive_url="https://codeload.github.com/Tencent/BrowserSkill/tar.gz/${source_commit}"
+archive_url="${BROWSERSKILL_ARCHIVE_URL:-${default_archive_url}}"
+mkdir -p "$build_dir/source"
+if ! fetch_archive "$archive_url"; then
+    if [ "$archive_url" != "$default_archive_url" ]; then
+        exit 1
+    fi
+    mirror_url="https://gh-proxy.com/${default_archive_url#https://}"
+    echo "BrowserSkill archive download failed; retrying via ${mirror_url}" >&2
+    fetch_archive "$mirror_url"
+fi
+tar --strip-components=1 -xzf "$build_dir/source.tar.gz" -C "$build_dir/source"
 (
   cd "$build_dir/source"
   npx --yes pnpm@10.17.0 install --frozen-lockfile

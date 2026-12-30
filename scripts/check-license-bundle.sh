@@ -16,9 +16,11 @@ if grep -Eq 'github.com/(longbridgeapp/opencc|liuzl/(da|cedar-go)|adamzy/cedar-g
 fi
 
 test -s licenses/sources/modules.tsv
-while read -r module_name module_version checksum; do
+while IFS=$'\t' read -r module_name module_version checksum; do
+    # Strip a trailing CR so CRLF checkouts do not corrupt the 64-hex checksum.
+    checksum="${checksum%$'\r'}"
     [[ "${checksum}" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid source checksum for ${module_name}" >&2; exit 1; }
-    actual_version="$(awk -v name="${module_name}" '$1 == name { print $2 }' go.mod)"
+    actual_version="$(awk -v name="${module_name}" '{ gsub(/\r/, "") } $1 == name { print $2 }' go.mod)"
     if [ "${actual_version}" != "${module_version}" ]; then
         echo "Update the source manifest for ${module_name}: expected ${module_version}, got ${actual_version}" >&2
         exit 1
