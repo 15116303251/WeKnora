@@ -76,11 +76,39 @@ func (c *Client) send(
 	return resp, data, nil
 }
 
+// litellmUserID is the single formatter for the reserved LiteLLM user
+// namespace t<digits>-u<digits> (AI模型出口LiteLLM团队人员关联设计 v0.2.1).
+// It matches LiteLLM_UserTable.user_id and therefore spend_logs.end_user,
+// and fails closed unless both IDs are positive integers.
+func litellmUserID(tenantExternalID int64, externalUserID string) (string, bool) {
+	if tenantExternalID <= 0 || !positiveDecimal(externalUserID) {
+		return "", false
+	}
+	return fmt.Sprintf("t%d-u%s", tenantExternalID, externalUserID), true
+}
+
+func positiveDecimal(s string) bool {
+	if s == "" {
+		return false
+	}
+	hasNonZero := false
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+		if r != '0' {
+			hasNonZero = true
+		}
+	}
+	return hasNonZero
+}
+
 // applyCallerIdentity injects the verified business identity into the
 // OpenAI-compatible request for LiteLLM spend-log attribution. It only fires
-// for business-RBAC sessions (users.external_user_id != nil), so native
-// WeKnora sessions and direct vendor endpoints are untouched and WeKnora
-// internal UUIDs are never reported as business user IDs.
+// for business-RBAC sessions carrying both a valid external tenant ID and a
+// positive-integer external user ID, so native WeKnora sessions and direct
+// vendor endpoints are untouched and WeKnora internal UUIDs are never
+// reported as business user IDs.
 //
 // Request body "user" is the OpenAI standard field (LiteLLM stores it in
 // end_user); the returned map is sent via x-litellm-spend-logs-metadata so
@@ -90,18 +118,23 @@ func applyCallerIdentity(ctx context.Context, body map[string]any) map[string]an
 	if !ok || u == nil || u.ExternalUserID == nil {
 		return nil
 	}
-	externalUserID := strings.TrimSpace(*u.ExternalUserID)
-	if externalUserID == "" {
+	t, ok := ctx.Value(types.TenantInfoContextKey).(*types.Tenant)
+	if !ok || t == nil || t.ExternalTenantID == nil {
 		return nil
 	}
-	body["user"] = externalUserID
+	externalUserID := strings.TrimSpace(*u.ExternalUserID)
+	userID, ok := litellmUserID(*t.ExternalTenantID, externalUserID)
+	if !ok {
+		return nil
+	}
+	body["user"] = userID
 
 	// Business-RBAC WeKnora sessions always come from the business sys_user
 	// (ADMIN); WX_USER never enters WeKnora.
-	meta := map[string]any{"user_type": "ADMIN"}
-	if t, ok := ctx.Value(types.TenantInfoContextKey).(*types.Tenant); ok && t != nil &&
-		t.ExternalTenantID != nil && *t.ExternalTenantID > 0 {
-		meta["tenant_id"] = strconv.FormatInt(*t.ExternalTenantID, 10)
+	meta := map[string]any{
+		"user_type":        "ADMIN",
+		"tenant_id":        strconv.FormatInt(*t.ExternalTenantID, 10),
+		"business_user_id": externalUserID,
 	}
 	if sid, ok := types.SessionIDFromContext(ctx); ok {
 		meta["session_id"] = sid

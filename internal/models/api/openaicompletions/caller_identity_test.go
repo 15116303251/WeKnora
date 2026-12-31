@@ -21,6 +21,25 @@ func businessIdentityContext(userID string, tenantID *int64) context.Context {
 	return ctx
 }
 
+func TestLitellmUserID(t *testing.T) {
+	id, ok := litellmUserID(1, "10001")
+	assert.True(t, ok)
+	assert.Equal(t, "t1-u10001", id)
+	id, ok = litellmUserID(12, "3")
+	assert.True(t, ok)
+	assert.Equal(t, "t12-u3", id)
+
+	for _, tc := range []struct {
+		tenant int64
+		user   string
+	}{
+		{0, "1"}, {-1, "1"}, {1, ""}, {1, "0"}, {1, "abc"}, {1, "1-2"}, {1, "  "},
+	} {
+		_, ok := litellmUserID(tc.tenant, tc.user)
+		assert.False(t, ok, "should reject tenant=%d user=%q", tc.tenant, tc.user)
+	}
+}
+
 func TestApplyCallerIdentity(t *testing.T) {
 	tid := int64(10000)
 	zero := int64(0)
@@ -28,13 +47,14 @@ func TestApplyCallerIdentity(t *testing.T) {
 	t.Run("business RBAC session injects verified business identity", func(t *testing.T) {
 		body := map[string]any{"model": "glm-flash-lite"}
 		meta := applyCallerIdentity(businessIdentityContext("10001", &tid), body)
-		assert.Equal(t, "10001", body["user"])
+		assert.Equal(t, "t10000-u10001", body["user"])
 		require.NotNil(t, meta)
 		assert.Equal(t, map[string]any{
-			"user_type":  "ADMIN",
-			"tenant_id":  "10000",
-			"session_id": "sess-10001",
-			"request_id": "req-10001",
+			"user_type":        "ADMIN",
+			"tenant_id":        "10000",
+			"business_user_id": "10001",
+			"session_id":       "sess-10001",
+			"request_id":       "req-10001",
 		}, meta)
 	})
 
@@ -46,21 +66,21 @@ func TestApplyCallerIdentity(t *testing.T) {
 		assert.NotContains(t, body, "user")
 	})
 
-	t.Run("empty external user ID is ignored", func(t *testing.T) {
-		body := map[string]any{"model": "glm-flash-lite"}
-		meta := applyCallerIdentity(businessIdentityContext("   ", &tid), body)
-		assert.Nil(t, meta)
-		assert.NotContains(t, body, "user")
+	t.Run("empty, non-numeric or zero external user ID is ignored", func(t *testing.T) {
+		for _, uid := range []string{"   ", "abc", "0", "1-2"} {
+			body := map[string]any{"model": "glm-flash-lite"}
+			meta := applyCallerIdentity(businessIdentityContext(uid, &tid), body)
+			assert.Nil(t, meta)
+			assert.NotContains(t, body, "user")
+		}
 	})
 
-	t.Run("missing or zero external tenant ID omits tenant_id safely", func(t *testing.T) {
+	t.Run("missing or zero external tenant ID fails closed without bare user ID", func(t *testing.T) {
 		for _, tenantID := range []*int64{nil, &zero} {
 			body := map[string]any{"model": "glm-flash-lite"}
 			meta := applyCallerIdentity(businessIdentityContext("10001", tenantID), body)
-			require.NotNil(t, meta)
-			assert.Equal(t, "10001", body["user"])
-			assert.NotContains(t, meta, "tenant_id")
-			assert.Equal(t, "ADMIN", meta["user_type"])
+			assert.Nil(t, meta)
+			assert.NotContains(t, body, "user")
 		}
 	})
 }
@@ -103,11 +123,12 @@ func TestCallerIdentitySentToLiteLLM(t *testing.T) {
 
 	require.Len(t, bodies, 3)
 	for i := 0; i < 2; i++ {
-		assert.Equal(t, "10001", bodies[i]["user"])
+		assert.Equal(t, "t10000-u10001", bodies[i]["user"])
 		var meta map[string]any
 		require.NoError(t, json.Unmarshal([]byte(headers[i].Get("x-litellm-spend-logs-metadata")), &meta))
 		assert.Equal(t, "ADMIN", meta["user_type"])
 		assert.Equal(t, "10000", meta["tenant_id"])
+		assert.Equal(t, "10001", meta["business_user_id"])
 		assert.Equal(t, "sess-10001", meta["session_id"])
 		assert.Equal(t, "req-10001", meta["request_id"])
 	}
